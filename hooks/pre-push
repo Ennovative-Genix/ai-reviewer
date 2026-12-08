@@ -1,0 +1,30 @@
+#!/bin/sh
+# Global AI review gate. Git passes the remote name and URL, and the pushed refs on stdin.
+here=$(dirname -- "$0")
+refs=$(cat)
+
+# A global core.hooksPath hides the repository's own .git/hooks, so run its pre-push first.
+own="$(git rev-parse --git-common-dir)/hooks/pre-push"
+feed() {
+  printf '%s' "${refs:+$refs
+}" | "$@" || exit $?
+}
+if [ -x "$own" ]; then
+  feed "$own" "$@"
+elif command -v git-lfs >/dev/null 2>&1 && git grep -q 'filter=lfs' HEAD -- '*.gitattributes'; then
+  # Git LFS cannot install its hook while core.hooksPath is global, so upload from here.
+  feed git lfs pre-push "$@"
+fi
+
+[ "$(git config --bool --get aireview.enabled)" = false ] && exit 0
+sh "$here/../bin/in-scope" "$2" || exit 0
+
+REVIEW_REFS=$refs
+REVIEW_REMOTE=$1
+export REVIEW_REFS REVIEW_REMOTE
+
+tty="${REVIEW_TTY:-/dev/tty}" # REVIEW_TTY lets the tests supply the answers
+if (: <"$tty") 2>/dev/null; then
+  exec sh "$here/../bin/run" --hook <"$tty"
+fi
+exec sh "$here/../bin/run" --hook

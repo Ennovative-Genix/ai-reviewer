@@ -1,0 +1,9 @@
+#!/bin/sh
+# Runs review.mjs with the Node recorded at install time, which GUI Git clients may not have on PATH.
+node=$(git config --get aireview.node)
+[ -x "$node" ] || node=$(command -v node)
+if [ -z "$node" ]; then
+  echo "AI review: Node.js was not found. Run install.sh again ('git push --no-verify' skips the review)." >&2
+  exit 1
+fi
+exec "$node" "$(dirname -- "$0")/review.mjs" "$@"

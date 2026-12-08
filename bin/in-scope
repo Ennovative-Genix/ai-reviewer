@@ -1,0 +1,5 @@
+#!/bin/sh
+# Succeeds when the push URL in $1 belongs to a repository that must be reviewed.
+# The default also matches SSH host aliases such as git@github-work:Ennovative-Genix/repo.
+pattern=$(git config --get aireview.remotes) || pattern='github[^/:]*[:/]Ennovative-Genix/'
+printf '%s\n' "$1" | grep -qiE -- "$pattern"
