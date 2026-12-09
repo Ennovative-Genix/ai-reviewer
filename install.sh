@@ -47,7 +47,8 @@ if ((uninstall)); then
   [[ $current == "$dir/hooks" ]] && git config --global --unset core.hooksPath
   git config --global --unset alias.ai-review || true
   git config --global --remove-section aireview 2>/dev/null || true
-  echo "Removed. You can now delete $dir and ~/.cache/ai-review."
+  if command -v node >/dev/null; then node "$dir/bin/editor.mjs" off; fi
+  echo "Removed. You can now delete $dir."
   exit 0
 fi
 
@@ -70,6 +71,12 @@ if [[ -z $bin ]]; then
 fi
 find_bin "$bin" >/dev/null || fail "$bin is not executable."
 
+if [[ -z $skill_file && -z $(git config --global --get aireview.skillFile || true) ]]; then
+  read -r -e -p "Path to the review skill file: " skill_file || true
+  [[ -n $skill_file ]] || fail "a review skill file is required. Enter its path or pass --skill-file."
+  # A typed path is not expanded by the shell.
+  [[ $skill_file != '~/'* ]] || skill_file=$HOME/${skill_file:2}
+fi
 if [[ -n $skill_file ]]; then
   [[ -f $skill_file ]] || fail "$skill_file does not exist."
   git config --global aireview.skillFile "$(realpath -- "$skill_file")"
@@ -81,6 +88,7 @@ git config --global aireview.bin "$bin"
 git config --global aireview.node "$node"
 git config --global alias.ai-review "!sh '$dir/bin/run'"
 git config --global core.hooksPath "$dir/hooks"
+"$node" "$dir/bin/editor.mjs" on || echo "ai-review: could not set up the report preview." >&2
 
 echo
 "$node" "$dir/bin/review.mjs" check || fail "installed, but the check above failed."

@@ -1,7 +1,7 @@
 /** End-to-end tests: real Git, a temporary HOME, local remotes and a fake AI CLI. */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -17,7 +17,15 @@ const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('fake 1.0'); process.exit(0); }
 const input = args.includes('--setting-sources') ? fs.readFileSync(0, 'utf8') : '';
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, input }) + '\\n');
-const review = { summary: 'Adds a line.', findings: JSON.parse(process.env.FAKE_FINDINGS || '[]') };
+if (process.env.FAKE_APPEND) fs.appendFileSync(process.env.FAKE_APPEND, '// edited during review\\n');
+const calls = fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\\n').length;
+const findings = process.env.FAKE_FIXED_AFTER_FIRST && calls > 1 ? [] : JSON.parse(process.env.FAKE_FINDINGS || '[]');
+if (args.includes('--allowedTools')) {
+  if (process.env.FAKE_FIX_FILE) fs.appendFileSync(process.env.FAKE_FIX_FILE, '// fixed by ai\\n');
+  console.log(JSON.stringify({ result: 'Changed it.' }));
+  process.exit(0);
+}
+const review = { summary: 'Adds a line.', findings };
 if (process.env.FAKE_MODE === 'hang') setTimeout(() => {}, 60000);
 else if (process.env.FAKE_MODE === 'garbage') console.log('not json');
 else if (args.includes('--setting-sources')) console.log(JSON.stringify({ structured_output: review }));
@@ -51,8 +59,16 @@ function sandbox({ tool = 'claude', install = true } = {}) {
     FAKE_LOG: path.join(dir, 'calls.log'),
   });
 
-  const run = (command, args, cwd = dir, extra = {}) => {
-    const result = spawnSync(command, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8' });
+  // Stands in for VS Code, so that the tests never open files in a real editor.
+  const bin = path.join(dir, 'editor-bin');
+  const opened = path.join(dir, 'opened.log');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'code'), `#!/bin/sh\necho "$@" >> "${opened}"\n`);
+  chmodSync(path.join(bin, 'code'), 0o755);
+  env.PATH = `${bin}:${env.PATH}`;
+
+  const run = (command, args, cwd = dir, extra = {}, input = '') => {
+    const result = spawnSync(command, args, { cwd, env: { ...env, ...extra }, input, encoding: 'utf8' });
     return { status: result.status, output: `${result.stdout}${result.stderr}` };
   };
   const git = (cwd, ...args) =>
@@ -68,18 +84,15 @@ function sandbox({ tool = 'claude', install = true } = {}) {
     git(cwd, 'commit', '--quiet', '-m', message);
   };
 
-  // The shared skill repository.
-  const skillRepo = path.join(dir, 'prompt-framework');
-  git(dir, 'init', '--quiet', skillRepo);
-  commit(skillRepo, 'skills.md', 'SKILL-MARKER: review carefully.\n');
-  git(dir, 'config', '--global', 'aireview.skillRepo', skillRepo);
+  const skillFile = path.join(dir, 'skills.md');
+  writeFileSync(skillFile, 'SKILL-MARKER: review carefully.\n');
 
   const fake = path.join(dir, 'fake-cli');
   writeFileSync(fake, FAKE_CLI);
   chmodSync(fake, 0o755);
   const installer = (...args) => run('bash', [path.join(installDir, 'install.sh'), ...args]);
   if (install) {
-    const result = installer('--tool', tool, '--bin', fake);
+    const result = installer('--tool', tool, '--bin', fake, '--skill-file', skillFile);
     assert.equal(result.status, 0, result.output);
   }
 
@@ -105,7 +118,7 @@ function sandbox({ tool = 'claude', install = true } = {}) {
   const pushed = (remote) =>
     spawnSync('git', ['rev-parse', '--verify', 'refs/heads/feature/ADO-1-x'], { cwd: remote }).status === 0;
 
-  return { dir, env, run, git, commit, project, push, calls, pushed, fake, installer, skillRepo };
+  return { dir, env, run, git, commit, project, push, calls, pushed, fake, installer, skillFile, opened };
 }
 
 describe('each AI tool', () => {
@@ -140,7 +153,7 @@ describe('each AI tool', () => {
     });
   }
 
-  test('the CLI is run read-only and is given the shared skill', () => {
+  test('the CLI is run read-only and is given the review skill', () => {
     const s = sandbox();
     const { work } = s.project();
     s.push(work);
@@ -184,6 +197,127 @@ describe('accepting findings', () => {
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /READY TO PUSH/);
     assert.ok(!s.pushed(remote));
+  });
+});
+
+describe('the report', () => {
+  test('is written as Markdown and opened when there are findings', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const findings = JSON.stringify([{ ...JSON.parse(BLOCKER)[0], why: '![x](https://example.com/a.png) <img>' }]);
+    s.push(work, { FAKE_FINDINGS: findings });
+    const report = readFileSync(path.join(work, '.git/ai-review/ai-review-report.md'), 'utf8');
+    assert.match(report, /^# .*DO NOT PUSH/);
+    assert.match(report, /\[app\.js:2\]\(\.\.\/\.\.\/app\.js#L2\)/);
+    assert.match(report, /const key = 'abc';/);
+    assert.doesNotMatch(report, /!\[x\]|<img>/);
+    assert.match(readFileSync(s.opened, 'utf8'), /^-r .*ai-review-report\.md$/m);
+  });
+
+  test('is not opened for a clean review', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    s.push(work);
+    assert.ok(!existsSync(s.opened));
+  });
+
+  test('install adds the preview setting, and uninstall removes only that', () => {
+    const s = sandbox({ install: false });
+    const file = path.join(s.dir, '.vscode-server/data/Machine/settings.json');
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '{ "editor.tabSize": 2 }');
+    s.installer('--tool', 'claude', '--bin', s.fake, '--skill-file', s.skillFile);
+    const settings = () => JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(
+      settings()['workbench.editorAssociations']['**/ai-review-report.md'],
+      'vscode.markdown.preview.editor',
+    );
+    s.installer('--uninstall');
+    assert.deepEqual(settings(), { 'editor.tabSize': 2 });
+  });
+});
+
+describe('re-review', () => {
+  test('git ai-review includes new files that are not added yet', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    writeFileSync(path.join(work, 'new.js'), 'const brandNew = 1;\n');
+    s.run('git', ['ai-review'], work);
+    assert.match(readFileSync(path.join(work, '.git/ai-review/diff.patch'), 'utf8'), /\+\+\+ b\/new\.js[\s\S]*brandNew/);
+  });
+
+  const rereviewPush = (s, work, extra = {}) => {
+    const answers = path.join(s.dir, 'answers');
+    writeFileSync(answers, 'r\nq\n');
+    return s.push(work, {
+      FAKE_FINDINGS: BLOCKER,
+      FAKE_APPEND: path.join(work, 'app.js'),
+      REVIEW_INTERACTIVE: '1',
+      REVIEW_TTY: answers,
+      ...extra,
+    });
+  };
+
+  test('during a push, a re-review also reviews edits made since the push started', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const result = rereviewPush(s, work);
+    assert.match(result.output, /Now reviewing your working tree/);
+    assert.equal(s.calls().length, 2);
+    assert.match(readFileSync(path.join(work, '.git/ai-review/diff.patch'), 'utf8'), /edited during review/);
+    assert.notEqual(result.status, 0);
+  });
+
+  test('a clean re-review of the working tree still does not push the older commit', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const result = rereviewPush(s, work, { FAKE_FIXED_AFTER_FIRST: '1' });
+    assert.match(result.output, /sends [0-9a-f]{8} without it/);
+    assert.notEqual(result.status, 0);
+    assert.ok(!s.pushed(remote));
+  });
+});
+
+describe('AI fixes', () => {
+  const LOW = { ...JSON.parse(BLOCKER)[0], severity: 'Low', title: 'Unused variable', snippet: 'const a = 1;', line: 1 };
+  const fixPush = (s, work, answers, findings, extra = {}) => {
+    const file = path.join(s.dir, 'answers');
+    writeFileSync(file, answers);
+    return s.push(work, {
+      FAKE_FINDINGS: findings,
+      FAKE_FIX_FILE: path.join(work, 'app.js'),
+      REVIEW_INTERACTIVE: '1',
+      REVIEW_TTY: file,
+      ...extra,
+    });
+  };
+
+  test('fix <n> edits the working tree with edit-only access', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const result = fixPush(s, work, 'fix 1\nq\n', BLOCKER);
+    assert.match(result.output, /Changed: app\.js/);
+    assert.match(readFileSync(path.join(work, 'app.js'), 'utf8'), /fixed by ai/);
+    const { args, input } = s.calls()[1];
+    assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write');
+    assert.match(input, /Hard-coded key/);
+  });
+
+  test('fix all sends every finding that is not accepted', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    fixPush(s, work, 'fix all\nq\n', JSON.stringify([...JSON.parse(BLOCKER), LOW]));
+    const { input } = s.calls()[1];
+    assert.match(input, /Hard-coded key/);
+    assert.match(input, /Unused variable/);
+  });
+
+  test('fix is refused for a tool that cannot be limited to editing', () => {
+    const s = sandbox({ tool: 'cursor' });
+    const { work } = s.project();
+    const result = fixPush(s, work, 'fix 1\nq\n', BLOCKER);
+    assert.match(result.output, /only with the Claude CLI/);
+    assert.equal(s.calls().length, 1);
   });
 });
 
@@ -267,7 +401,7 @@ describe("the repository's own .git/hooks", () => {
     writeFileSync(path.join(bin, 'git-lfs'), `#!/bin/sh\necho "$@" >> "${log}"\ncat >> "${log}"\n`);
     chmodSync(path.join(bin, 'git-lfs'), 0o755);
     s.commit(work, '.gitattributes', '*.bin filter=lfs\n');
-    assert.equal(s.push(work, { PATH: `${bin}:${process.env.PATH}` }).status, 0);
+    assert.equal(s.push(work, { PATH: `${bin}:${s.env.PATH}` }).status, 0);
     assert.match(readFileSync(log, 'utf8'), /^pre-push origin /);
     assert.match(readFileSync(log, 'utf8'), /refs\/heads\/feature\/ADO-1-x/);
   });
@@ -282,37 +416,37 @@ describe("the repository's own .git/hooks", () => {
   });
 });
 
-describe('the shared skill', () => {
-  test('the cached copy is used when it cannot be updated', () => {
+describe('the review skill', () => {
+  test('the push is blocked when the file is gone', () => {
     const s = sandbox();
     const { work } = s.project();
-    rmSync(s.skillRepo, { recursive: true });
-    const result = s.push(work);
-    assert.equal(result.status, 0, result.output);
-    assert.match(result.output, /cached copy/);
-  });
-
-  test('without any copy the push is blocked', () => {
-    const s = sandbox();
-    const { work } = s.project();
-    rmSync(s.env.XDG_CACHE_HOME, { recursive: true });
-    rmSync(s.skillRepo, { recursive: true });
+    rmSync(s.skillFile);
     const result = s.push(work);
     assert.notEqual(result.status, 0);
-    assert.match(result.output, /Cannot download the review skill/);
+    assert.match(result.output, /skill file .* does not exist/);
+    assert.equal(s.calls().length, 0);
   });
 });
 
 describe('install.sh', () => {
   const global = (s, key) => s.run('git', ['config', '--global', '--get', key]).output.trim();
+  const install = (s, input) =>
+    s.run('bash', [path.join(installDir, 'install.sh'), '--tool', 'claude', '--bin', s.fake], s.dir, {}, input);
 
-  test('does not enable anything when the skill is missing', () => {
+  test('asks for the skill file path, and expands ~', () => {
     const s = sandbox({ install: false });
-    s.git(s.dir, 'config', '--global', 'aireview.skillPath', 'missing.md');
-    const result = s.installer('--tool', 'claude', '--bin', s.fake);
-    assert.notEqual(result.status, 0);
-    assert.match(result.output, /does not exist/);
-    assert.equal(global(s, 'core.hooksPath'), '');
+    const result = install(s, '~/skills.md\n');
+    assert.equal(result.status, 0, result.output);
+    assert.equal(global(s, 'aireview.skillFile'), realpathSync(s.skillFile));
+  });
+
+  test('does not enable anything without an existing skill file', () => {
+    const s = sandbox({ install: false });
+    for (const input of ['', '/missing.md\n']) {
+      const result = install(s, input);
+      assert.notEqual(result.status, 0, result.output);
+      assert.equal(global(s, 'core.hooksPath'), '');
+    }
   });
 
   test('leaves an existing global hooks path alone', () => {
@@ -335,7 +469,7 @@ describe('install.sh', () => {
     s.git(source, 'commit', '--quiet', '-m', 'v1');
     const installed = path.join(s.dir, '.ai-review');
     s.git(s.dir, 'clone', '--quiet', source, installed);
-    const result = s.run('bash', [path.join(installed, 'install.sh'), '--tool', 'claude', '--bin', s.fake]);
+    const result = s.run('bash', [path.join(installed, 'install.sh'), '--tool', 'claude', '--bin', s.fake, '--skill-file', s.skillFile]);
     assert.equal(result.status, 0, result.output);
 
     s.commit(source, 'NEWER', 'v2\n');
