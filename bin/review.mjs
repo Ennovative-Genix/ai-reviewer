@@ -20,6 +20,7 @@ import * as antigravity from './adapters/antigravity.mjs';
 import * as claude from './adapters/claude.mjs';
 import * as cursor from './adapters/cursor.mjs';
 import { REPORT_NAME } from './editor.mjs';
+import { choose, canSelect } from './select.mjs';
 import { loadSkill } from './skill.mjs';
 
 const TOOLS = {
@@ -510,7 +511,19 @@ function openInEditor(finding) {
 }
 
 let inputLines;
+function askOnTerminal(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.once('close', () => resolve(null));
+    rl.question(question, (answer) => {
+      resolve(answer.trim());
+      rl.close();
+    });
+  });
+}
+
 async function ask(question) {
+  if (canSelect()) return askOnTerminal(question);
   inputLines ??= readline.createInterface({ input: process.stdin, terminal: false })[Symbol.asyncIterator]();
   process.stdout.write(question);
   const { value, done } = await inputLines.next();
@@ -647,12 +660,73 @@ function currentWork(target) {
   };
 }
 
-async function menu(findings, accepted, pending, open) {
+/** Fixes the given findings with the AI, leaving out accepted ones and failed local checks. */
+async function fixFindings(chosen, accepted) {
+  const fixable = chosen.filter((f) => f.category !== 'checks' && !covers(accepted.get(f.id), f));
+  if (fixable.length) await applyFixes(fixable);
+  else console.log('Nothing to fix there: it is accepted, or it is a failed local check.');
+}
+
+async function acceptFinding(finding, accepted, pending, open) {
+  if (!isBlocking(finding)) return console.log('Only Critical and High findings need accepting.');
+  if (covers(accepted.get(finding.id), finding)) return console.log('Already accepted.');
+  const reason = await ask(`Justification for accepting this ${finding.severity} issue: `);
+  if (!reason || oneLine(reason).length < MIN_REASON_LENGTH) {
+    return console.log(`Not accepted: give at least ${MIN_REASON_LENGTH} characters.`);
+  }
+  const acceptance = { severity: finding.severity, reason: oneLine(reason) };
+  accepted.set(finding.id, acceptance);
+  pending[finding.id] = acceptance;
+  writeFileSync(pendingFile(), JSON.stringify(pending, null, 2));
+  console.log(paint('32', `Accepted. ${open().length} blocking finding(s) left.`));
+}
+
+/** Arrow keys and Enter: pick a finding (or an action), then pick what to do with the finding. */
+async function arrowMenu(findings, accepted, pending, open) {
+  let at = 0;
+  for (;;) {
+    // During a push there is nothing left to decide once every blocking finding is accepted.
+    if (hookMode && !open().length) return 'done';
+    const rows = [
+      ...findings.map((f, index) => ({
+        label: `${f.severity.padEnd(8)} ${f.file}:${f.line}  ${f.title}${covers(accepted.get(f.id), f) ? '  (accepted)' : ''}`,
+        color: SEVERITY_COLOR[f.severity],
+        value: index,
+      })),
+      { label: 'Fix all with AI', value: 'fix-all' },
+      { label: 'Re-review', value: 'rereview' },
+      { label: 'Quit', value: 'done' },
+    ];
+    const picked = await choose('Select a finding or an action', rows, { initial: at });
+    if (!picked || picked.value === 'done') return 'done';
+    if (picked.value === 'rereview') return 'rereview';
+    at = rows.indexOf(picked);
+    if (picked.value === 'fix-all') {
+      await fixFindings(findings, accepted);
+      continue;
+    }
+
+    const finding = findings[picked.value];
+    const action = await choose(`${finding.severity}: ${finding.title} (${finding.file}:${finding.line})`, [
+      { label: 'Show details', value: 'details' },
+      { label: 'Open in VS Code', value: 'open' },
+      { label: 'Fix with AI', value: 'fix' },
+      { label: 'Accept with justification', value: 'accept' },
+      { label: 'Back', value: 'back' },
+    ]);
+    if (action?.value === 'details') printDetail(finding, accepted);
+    else if (action?.value === 'open') openInEditor(finding);
+    else if (action?.value === 'fix') await fixFindings([finding], accepted);
+    else if (action?.value === 'accept') await acceptFinding(finding, accepted, pending, open);
+  }
+}
+
+/** Typed commands, for when there is no terminal to draw the arrow-key list on. */
+async function typedMenu(findings, accepted, pending, open) {
   const help =
     '\n<n> details | o <n> open in VS Code | a <n> accept with justification | fix <n> / fix all | r re-review | q quit';
   console.log(help);
   for (;;) {
-    // During a push there is nothing left to decide once every blocking finding is accepted.
     if (hookMode && !open().length) return 'done';
     const input = await ask('review> ');
     if (input === null || input === 'q') return 'done';
@@ -661,43 +735,21 @@ async function menu(findings, accepted, pending, open) {
     const [, which] = input.match(/^fix\s+(all|\d+)$/) ?? [];
     if (which) {
       const chosen = which === 'all' ? findings : [findings[Number(which) - 1]].filter(Boolean);
-      // Failed local checks are not code the AI can be pointed at.
-      const fixable = chosen.filter((f) => f.category !== 'checks' && !covers(accepted.get(f.id), f));
-      if (fixable.length) await applyFixes(fixable);
-      else console.log(chosen.length ? 'Nothing to fix there: it is accepted, or it is a failed local check.' : help);
+      if (chosen.length) await fixFindings(chosen, accepted);
+      else console.log(help);
       continue;
     }
 
     const [, command = '', number] = input.match(/^(?:([oa])\s*)?(\d+)$/) ?? [];
     const finding = findings[Number(number) - 1];
-    if (!finding) {
-      console.log(help);
-    } else if (command === 'o') {
-      openInEditor(finding);
-    } else if (command === 'a') {
-      if (!isBlocking(finding)) {
-        console.log('Only Critical and High findings need accepting.');
-        continue;
-      }
-      if (covers(accepted.get(finding.id), finding)) {
-        console.log('Already accepted.');
-        continue;
-      }
-      const reason = await ask(`Justification for accepting this ${finding.severity} issue: `);
-      if (!reason || oneLine(reason).length < MIN_REASON_LENGTH) {
-        console.log(`Not accepted: give at least ${MIN_REASON_LENGTH} characters.`);
-        continue;
-      }
-      const acceptance = { severity: finding.severity, reason: oneLine(reason) };
-      accepted.set(finding.id, acceptance);
-      pending[finding.id] = acceptance;
-      writeFileSync(pendingFile(), JSON.stringify(pending, null, 2));
-      console.log(paint('32', `Accepted. ${open().length} blocking finding(s) left.`));
-    } else {
-      printDetail(finding, accepted);
-    }
+    if (!finding) console.log(help);
+    else if (command === 'o') openInEditor(finding);
+    else if (command === 'a') await acceptFinding(finding, accepted, pending, open);
+    else printDetail(finding, accepted);
   }
 }
+
+const menu = (...args) => (canSelect() ? arrowMenu(...args) : typedMenu(...args));
 
 function targets() {
   const head = git(['rev-parse', 'HEAD']);

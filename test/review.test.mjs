@@ -1,6 +1,6 @@
 /** End-to-end tests: real Git, a temporary HOME, local remotes and a fake AI CLI. */
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -318,6 +318,71 @@ describe('AI fixes', () => {
     const result = fixPush(s, work, 'fix 1\nq\n', BLOCKER);
     assert.match(result.output, /only with the Claude CLI/);
     assert.equal(s.calls().length, 1);
+  });
+});
+
+describe('the arrow-key menu', () => {
+  const KEY = { up: '\x1b[A', down: '\x1b[B', enter: '\r' };
+  const hasScript = process.platform === 'linux' && spawnSync('script', ['--version']).status === 0;
+
+  /** Runs a command on a pseudo-terminal, pressing each key once the screen has shown its pattern. */
+  const onTerminal = (s, cwd, command, steps, extra) =>
+    new Promise((resolve, reject) => {
+      const child = spawn('script', ['-qec', command, '/dev/null'], { cwd, env: { ...s.env, TERM: 'xterm', ...extra } });
+      let screen = '';
+      let step = 0;
+      let seen = 0;
+      const timer = setTimeout(() => (child.kill('SIGKILL'), reject(new Error(`stuck at step ${step}:\n${screen}`))), 20000);
+      child.stdout.on('data', (chunk) => {
+        screen += chunk;
+        let match;
+        while (step < steps.length && (match = steps[step][0].exec(screen.slice(seen)))) {
+          seen += match.index + match[0].length;
+          child.stdin.write(steps[step++][1]);
+        }
+      });
+      child.on('close', (status) => (clearTimeout(timer), resolve({ status, screen })));
+    });
+
+  test('arrow keys and Enter select a finding and an action', { skip: !hasScript }, async () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const result = await onTerminal(
+      s,
+      work,
+      'git ai-review',
+      [
+        [/Select a finding or an action/, KEY.enter], // the first finding
+        [/Show details/, KEY.down + KEY.down + KEY.enter], // Fix with AI
+        [/Changed: app\.js/, ''],
+        [/Select a finding or an action/, KEY.up + KEY.enter], // wraps round to Quit
+      ],
+      { FAKE_FINDINGS: BLOCKER, FAKE_FIX_FILE: path.join(work, 'app.js') },
+    );
+    assert.match(result.screen, /Changed: app\.js/);
+    assert.match(readFileSync(path.join(work, 'app.js'), 'utf8'), /fixed by ai/);
+    assert.equal(s.calls().length, 2, 'one review, one fix');
+  });
+
+  test('Esc steps back, and a typed justification still works on a terminal', { skip: !hasScript }, async () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const result = await onTerminal(
+      s,
+      work,
+      'git ai-review',
+      [
+        [/Select a finding or an action/, KEY.enter],
+        [/Show details/, '\x1b'], // Esc: back to the list
+        [/Select a finding or an action/, KEY.enter],
+        [/Show details/, KEY.down + KEY.down + KEY.down + KEY.enter], // Accept with justification
+        [/Justification for accepting/, 'Test key only, never used in production\r'],
+        [/Accepted\./, ''],
+        [/Select a finding or an action/, KEY.down + KEY.down + KEY.down + KEY.enter], // Quit
+      ],
+      { FAKE_FINDINGS: BLOCKER },
+    );
+    assert.match(result.screen, /Accepted\. 0 blocking/);
   });
 });
 
