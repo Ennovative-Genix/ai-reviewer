@@ -3,7 +3,7 @@
 set -euo pipefail
 
 dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="Usage: install.sh [--tool claude|cursor|antigravity] [--bin PATH] [--skill-file PATH]
+usage="Usage: install.sh [--tool claude|cursor|antigravity] [--bin PATH] [--skill-file PATH (default: SKILL.md here)]
        install.sh --uninstall"
 
 fail() {
@@ -71,12 +71,7 @@ if [[ -z $bin ]]; then
 fi
 find_bin "$bin" >/dev/null || fail "$bin is not executable."
 
-if [[ -z $skill_file && -z $(git config --global --get aireview.skillFile || true) ]]; then
-  read -r -e -p "Path to the review skill file: " skill_file || true
-  [[ -n $skill_file ]] || fail "a review skill file is required. Enter its path or pass --skill-file."
-  # A typed path is not expanded by the shell.
-  [[ $skill_file != '~/'* ]] || skill_file=$HOME/${skill_file:2}
-fi
+# The review rules are SKILL.md in this folder, unless another file is given.
 if [[ -n $skill_file ]]; then
   [[ -f $skill_file ]] || fail "$skill_file does not exist."
   git config --global aireview.skillFile "$(realpath -- "$skill_file")"

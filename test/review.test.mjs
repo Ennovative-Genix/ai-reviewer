@@ -591,20 +591,42 @@ describe('install.sh', () => {
   const install = (s, input) =>
     s.run('bash', [path.join(installDir, 'install.sh'), '--tool', 'claude', '--bin', s.fake], s.dir, {}, input);
 
-  test('asks for the skill file path, and expands ~', () => {
+  /** A copy of this tool without Git history, as a developer would have it after cloning. */
+  const copyOfTool = (s, skill) => {
+    const copy = path.join(s.dir, 'tool');
+    cpSync(installDir, copy, { recursive: true, filter: (file) => !/[\\/](\.git|node_modules)$/.test(file) });
+    if (skill === null) rmSync(path.join(copy, 'SKILL.md'));
+    else if (skill) writeFileSync(path.join(copy, 'SKILL.md'), skill);
+    return path.join(copy, 'install.sh');
+  };
+
+  test('uses SKILL.md from the install folder, without asking for a path', () => {
     const s = sandbox({ install: false });
-    const result = install(s, '~/skills.md\n');
+    const installer = copyOfTool(s, 'FOLDER-SKILL-MARKER: review carefully.\n');
+    const result = s.run('bash', [installer, '--tool', 'claude', '--bin', s.fake]);
     assert.equal(result.status, 0, result.output);
-    assert.equal(global(s, 'aireview.skillFile'), realpathSync(s.skillFile));
+    assert.equal(global(s, 'aireview.skillFile'), '');
+    const { work } = s.project();
+    s.push(work);
+    assert.match(s.calls()[0].input, /FOLDER-SKILL-MARKER/);
   });
 
-  test('does not enable anything without an existing skill file', () => {
+  test('--skill-file takes precedence over SKILL.md', () => {
     const s = sandbox({ install: false });
-    for (const input of ['', '/missing.md\n']) {
-      const result = install(s, input);
-      assert.notEqual(result.status, 0, result.output);
-      assert.equal(global(s, 'core.hooksPath'), '');
-    }
+    const installer = copyOfTool(s);
+    assert.equal(s.run('bash', [installer, '--tool', 'claude', '--bin', s.fake, '--skill-file', s.skillFile]).status, 0);
+    const { work } = s.project();
+    s.push(work);
+    assert.match(s.calls()[0].input, /SKILL-MARKER: review carefully/);
+    assert.doesNotMatch(s.calls()[0].input, /FOLDER-SKILL/);
+  });
+
+  test('does not enable anything when SKILL.md is missing', () => {
+    const s = sandbox({ install: false });
+    const result = s.run('bash', [copyOfTool(s, null), '--tool', 'claude', '--bin', s.fake]);
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /SKILL\.md does not exist/);
+    assert.equal(global(s, 'core.hooksPath'), '');
   });
 
   test('leaves an existing global hooks path alone', () => {
