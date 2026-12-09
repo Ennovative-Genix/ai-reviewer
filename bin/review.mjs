@@ -32,7 +32,7 @@ const SEVERITIES = ['Low', 'Medium', 'High', 'Critical'];
 const BLOCKING_RANK = SEVERITIES.indexOf('High');
 const CATEGORIES = ['security', 'correctness', 'tests', 'quality', 'hygiene'];
 const MIN_REASON_LENGTH = 15;
-const TRAILER = 'Review-Accepted:';
+const ACCEPTED = 'Review-Accepted';
 const TIMEOUT_MS = Number(process.env.REVIEW_TIMEOUT_MS) || 10 * 60 * 1000;
 const ZERO_SHA = /^0+$/;
 const EXCLUDED = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'poetry.lock'].flatMap((file) => [
@@ -118,10 +118,13 @@ function pushBase(localSha, remoteSha, remote) {
 const MAX_UNTRACKED_BYTES = 1024 * 1024;
 
 /** `git diff` ignores files that are not tracked yet, so a manual review adds them as new files. */
-function untrackedDiff() {
+function untrackedFiles() {
   const files = git(['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ...EXCLUDED]).split('\0');
-  return files
-    .filter((file) => file && lstatSync(file).isFile() && lstatSync(file).size <= MAX_UNTRACKED_BYTES)
+  return files.filter((file) => file && lstatSync(file).isFile() && lstatSync(file).size <= MAX_UNTRACKED_BYTES);
+}
+
+function untrackedDiff() {
+  return untrackedFiles()
     .map((file) => {
       const run = spawnSync('git', ['diff', '--no-color', '--no-ext-diff', '--no-index', '--', '/dev/null', file], {
         encoding: 'utf8',
@@ -321,17 +324,35 @@ async function review(target, change, accepted, { fresh }) {
 
 // ---------------------------------------------------------------- acceptances
 
+/**
+ * Reads the acceptances recorded in commit messages: the labelled blocks written by
+ * recordAcceptances(), and the older one-line form `Review-Accepted: id | severity | ...`.
+ */
 function acceptancesFrom(messages) {
   const accepted = new Map();
-  for (const line of messages.split('\n')) {
-    if (!line.startsWith(TRAILER)) continue;
-    const [id, severity, location, title, reason] = line.slice(TRAILER.length).split('|').map((p) => p.trim());
-    if (!reason || !SEVERITIES.includes(severity)) continue;
+  const add = (id, severity, location, title, reason) => {
+    if (!id || !reason || !SEVERITIES.includes(severity)) return;
     const previous = accepted.get(id);
     if (!previous || SEVERITIES.indexOf(severity) > SEVERITIES.indexOf(previous.severity)) {
       accepted.set(id, { id, severity, location, title, reason });
     }
-  }
+  };
+
+  const lines = messages.split('\n');
+  lines.forEach((line, index) => {
+    if (line.startsWith(`${ACCEPTED}:`)) {
+      const [id, severity, location, title, reason] = line.slice(ACCEPTED.length + 1).split('|').map((p) => p.trim());
+      add(id, severity, location, title, reason);
+    } else if (line.trim() === ACCEPTED) {
+      const fields = {};
+      for (const text of lines.slice(index + 1)) {
+        if (!text.trim()) break;
+        const [, label, value] = text.match(/^([A-Za-z ]+?):\s*(.*)$/) ?? [];
+        if (label) fields[label.toLowerCase()] = value.trim();
+      }
+      add(fields.ref, fields.severity, fields.location, fields.issue, fields.justification);
+    }
+  });
   return accepted;
 }
 
@@ -344,21 +365,41 @@ const covers = (acceptance, finding) =>
 
 const isBlocking = (finding) => SEVERITIES.indexOf(finding.severity) >= BLOCKING_RANK;
 
+/** One labelled block per finding. Plain text cannot be bold, so the justification gets a capitalised label. */
+function acceptanceBlock({ finding, reason }, who) {
+  const field = (label, value) => `${`${label}:`.padEnd(16)}${value}`;
+  return [
+    ACCEPTED,
+    '-'.repeat(ACCEPTED.length),
+    field('Severity', finding.severity),
+    field('Location', `${finding.file}:${finding.line}`),
+    field('Issue', finding.title),
+    field('JUSTIFICATION', oneLine(reason)),
+    field('Accepted by', who),
+    // Only for this tool: it matches the same finding in later reviews, even when the AI words it differently.
+    field('Ref', finding.id),
+  ].join('\n');
+}
+
+function acceptanceSubject(entries, ticket) {
+  const counts = [...SEVERITIES]
+    .reverse()
+    .map((severity) => [severity, entries.filter(({ finding }) => finding.severity === severity).length])
+    .filter(([, count]) => count);
+  const what =
+    entries.length === 1
+      ? `accept 1 ${counts[0][0]} pre-push finding`
+      : `accept ${entries.length} pre-push findings (${counts.map(([severity, count]) => `${count} ${severity}`).join(', ')})`;
+  return `chore(review): ${what}${ticket ? ` [${ticket}]` : ''}`;
+}
+
 function recordAcceptances(entries, ticket) {
-  const name = git(['config', 'user.name']);
-  const email = git(['config', 'user.email']);
-  const lines = entries.map(
-    ({ finding, reason }) =>
-      `${TRAILER} ${finding.id} | ${finding.severity} | ${finding.file}:${finding.line} | ` +
-      `${finding.title} | ${oneLine(reason)} | ${oneLine(name)} <${oneLine(email)}>`,
-  );
-  const subject = `chore(review): accept ${entries.length} pre-push finding(s)${ticket ? ` [${ticket}]` : ''}`;
+  const who = `${oneLine(git(['config', 'user.name']))} <${oneLine(git(['config', 'user.email']))}>`;
+  const message = `${acceptanceSubject(entries, ticket)}\n\n${entries.map((entry) => acceptanceBlock(entry, who)).join('\n\n')}\n`;
   const head = git(['rev-parse', 'HEAD']);
   const sign = tryGit(['config', '--bool', 'commit.gpgsign']) === 'true' ? ['-S'] : [];
   // commit-tree reuses HEAD's tree, so staged work is never swept into this commit.
-  const commit = git(['commit-tree', 'HEAD^{tree}', '-p', head, ...sign, '-F', '-'], {
-    input: `${subject}\n\n${lines.join('\n')}\n`,
-  });
+  const commit = git(['commit-tree', 'HEAD^{tree}', '-p', head, ...sign, '-F', '-'], { input: message });
   git(['update-ref', '-m', 'pre-push review acceptance', 'HEAD', commit, head]);
   rmSync(pendingFile(), { force: true });
   return commit;
@@ -564,6 +605,76 @@ async function localChecks(target, reviewKey) {
 
 // ---------------------------------------------------------------- gate
 
+/**
+ * Pushes HEAD, which holds a commit made during this push (the working tree that was reviewed,
+ * or the recorded justifications). The running push carries the commit from before, so the
+ * caller must stop it: letting it finish would be rejected, or move the branch back.
+ */
+function pushHead(target) {
+  const sha = git(['rev-parse', '--short', 'HEAD']);
+  const ref = target.remoteRef?.startsWith('refs/') ? target.remoteRef : `refs/heads/${target.branch}`;
+  console.log(`Pushing ${sha} ...`);
+  const pushed = spawnSync('git', ['push', '--no-verify', target.pushTo || 'origin', `HEAD:${ref}`], { stdio: 'inherit' });
+  if (pushed.status !== 0) {
+    console.log(paint('31', 'The push failed. Your changes are committed: run `git push` to try again.'));
+    return false;
+  }
+  console.log(paint('32', `Pushed ${sha}.`));
+  console.log('(Git now reports "failed to push" for the original attempt: that is expected.)');
+  return true;
+}
+
+const DEFAULT_COMMIT_MESSAGE = 'fix: address AI review findings';
+
+async function pickPushOption() {
+  if (canSelect()) {
+    const picked = await choose('Nothing blocks the push. How do you want to continue?', [
+      { label: 'Commit my changes and push', value: 'push' },
+      { label: 'Commit my changes, push later', value: 'commit' },
+      { label: 'Cancel the push', value: 'cancel' },
+    ]);
+    return picked?.value ?? 'cancel';
+  }
+  const answer = await ask('[p] commit and push | [c] commit only | [q] cancel > ');
+  return { p: 'push', c: 'commit' }[answer] ?? 'cancel';
+}
+
+/**
+ * A re-review looked at the working tree, which the running push does not send. Commit what
+ * was reviewed, and push that instead. The running push is always stopped: it carries the
+ * older commit, and letting it finish could move the branch back.
+ */
+async function commitAndPush(target) {
+  console.log(paint('1;33', `\nYour working tree was reviewed, but this push sends ${target.pushedSha.slice(0, 8)} without it.`));
+  if (!interactive) {
+    console.log('Commit your changes and run `git push` again.');
+    return false;
+  }
+  const choice = await pickPushOption();
+  if (choice === 'cancel') {
+    console.log('Push cancelled. Your changes are not committed.');
+    return false;
+  }
+
+  const message = (await ask(`Commit message [${DEFAULT_COMMIT_MESSAGE}]: `)) || DEFAULT_COMMIT_MESSAGE;
+  const run = (args) => spawnSync('git', args, { stdio: 'inherit' }).status === 0;
+  // Only what the review covered: tracked changes, and the new files it was shown.
+  const added = run(['add', '-u']) && (untrackedFiles().length === 0 || run(['add', '--', ...untrackedFiles()]));
+  if (!added || !run(['commit', '-m', message])) {
+    console.log(paint('31', 'Could not commit your changes. Nothing was pushed.'));
+    return false;
+  }
+  const sha = git(['rev-parse', '--short', 'HEAD']);
+  console.log(paint('32', `Committed ${sha}.`));
+  if (choice === 'commit') {
+    console.log('Run `git push` when you are ready.');
+    return false;
+  }
+
+  pushHead(target);
+  return false;
+}
+
 /** Returns true when the push (or the manual review) may proceed. */
 async function gate(target) {
   let fresh = false;
@@ -620,13 +731,7 @@ async function gate(target) {
     }
 
     const toRecord = findings.filter((f) => isBlocking(f) && !covers(recorded.get(f.id), f));
-    if (!toRecord.length && target.pushedSha) {
-      console.log(
-        paint('1;33', `\nYour working tree was reviewed, but this push sends ${target.pushedSha.slice(0, 8)} without it.`),
-      );
-      console.log('Commit your changes and run `git push` again.');
-      return false;
-    }
+    if (!toRecord.length && target.pushedSha) return commitAndPush(target);
     if (!toRecord.length) return true;
 
     if (target.sha !== git(['rev-parse', 'HEAD'])) {
@@ -637,8 +742,7 @@ async function gate(target) {
     const commit = recordAcceptances(entries, target.branch.match(/ADO-\d+/i)?.[0]);
     console.log(paint('32', `\nJustifications recorded in commit ${commit.slice(0, 8)}.`));
     if (!hookMode) return true;
-    console.log(paint('1;33', 'Run `git push` again to include it.'));
-    console.log('(Git now reports "failed to push": that is expected for this attempt.)');
+    pushHead(target);
     return false;
   }
 }
@@ -768,13 +872,15 @@ function targets() {
     .split('\n')
     .map((line) => line.trim().split(/\s+/))
     .filter(([localRef, localSha]) => localSha && !ZERO_SHA.test(localSha) && !localRef.startsWith('refs/tags/'))
-    .map(([localRef, localSha, , remoteSha]) => ({
+    .map(([localRef, localSha, remoteRef, remoteSha]) => ({
       branch: localRef === 'HEAD' ? current : localRef.replace('refs/heads/', ''),
       sha: localSha,
       workingTree: false,
       base: pushBase(localSha, remoteSha, remote),
       remote,
       remoteSha,
+      remoteRef,
+      pushTo: process.env.REVIEW_REMOTE,
     }));
 }
 

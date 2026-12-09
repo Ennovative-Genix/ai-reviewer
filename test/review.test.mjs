@@ -1,6 +1,7 @@
 /** End-to-end tests: real Git, a temporary HOME, local remotes and a fake AI CLI. */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -173,21 +174,74 @@ describe('each AI tool', () => {
 });
 
 describe('accepting findings', () => {
-  test('a justification is committed, and the next push reuses the review', () => {
+  test('a justification is committed and pushed straight away', () => {
     const s = sandbox();
     const { work, remote } = s.project();
     const answers = path.join(s.dir, 'answers');
     writeFileSync(answers, 'a 1\nTest key only, never used in production\n');
 
-    const first = s.push(work, { FAKE_FINDINGS: BLOCKER, REVIEW_INTERACTIVE: '1', REVIEW_TTY: answers });
-    assert.match(first.output, /Run `git push` again/);
-    assert.match(s.git(work, 'log', '-1', '--format=%B'), /Review-Accepted: .*High.*Test key only/);
-
-    const second = s.push(work, { FAKE_FINDINGS: BLOCKER });
-    assert.equal(second.status, 0, second.output);
-    assert.match(second.output, /reusing it/);
-    assert.ok(s.pushed(remote));
+    const result = s.push(work, { FAKE_FINDINGS: BLOCKER, REVIEW_INTERACTIVE: '1', REVIEW_TTY: answers });
+    assert.match(result.output, /Pushed [0-9a-f]+/);
+    const message = s.git(work, 'log', '-1', '--format=%B');
+    assert.match(message, /^chore\(review\): accept 1 High pre-push finding \[ADO-1\]$/m);
+    assert.match(message, /^Review-Accepted\n-{15}\nSeverity:\s+High\nLocation:\s+app\.js:2\nIssue:\s+Hard-coded key\n/m);
+    assert.match(message, /^JUSTIFICATION:\s+Test key only, never used in production$/m);
+    assert.match(message, /^Accepted by:\s+Dev <dev@example\.com>\nRef:\s+[0-9a-f]{10}$/m);
+    assert.equal(s.git(remote, 'rev-parse', 'refs/heads/feature/ADO-1-x'), s.git(work, 'rev-parse', 'HEAD'));
+    assert.notEqual(result.status, 0, 'the original push, which lacks the justification commit, is stopped');
     assert.equal(s.calls().length, 1);
+  });
+
+  // The id the tool gives the finding in BLOCKER: a hash of its file, category and offending line.
+  const BLOCKER_ID = createHash('sha1')
+    .update(['app.js', 'security', "const key = 'abc';"].join('\0'))
+    .digest('hex')
+    .slice(0, 10);
+  const showsAccepted = (s, work) => {
+    const result = s.run('git', ['ai-review'], work, { FAKE_FINDINGS: BLOCKER });
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /Hard-coded key \(accepted\)/);
+    assert.doesNotMatch(result.output, /DO NOT PUSH/);
+  };
+
+  test('the recorded justification is recognised by the next review', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const answers = path.join(s.dir, 'answers');
+    writeFileSync(answers, 'a 1\nApproved by lead: see ADO-9 | temporary\n');
+    s.push(work, { FAKE_FINDINGS: BLOCKER, REVIEW_INTERACTIVE: '1', REVIEW_TTY: answers });
+    assert.match(s.git(work, 'log', '-1', '--format=%B'), /^JUSTIFICATION:\s+Approved by lead: see ADO-9 \/ temporary$/m);
+    showsAccepted(s, work);
+  });
+
+  test('several accepted findings get one block each, and the subject counts them by severity', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const answers = path.join(s.dir, 'answers');
+    writeFileSync(answers, 'a 1\nFirst reason, long enough\na 2\nSecond reason, long enough\n');
+    const two = JSON.stringify([
+      { ...JSON.parse(BLOCKER)[0], severity: 'Critical', title: 'Leaked key' },
+      { ...JSON.parse(BLOCKER)[0], title: 'Weak hash', snippet: 'const a = 1;', line: 1 },
+    ]);
+    s.push(work, { FAKE_FINDINGS: two, REVIEW_INTERACTIVE: '1', REVIEW_TTY: answers });
+    const message = s.git(work, 'log', '-1', '--format=%B');
+    assert.match(message, /^chore\(review\): accept 2 pre-push findings \(1 Critical, 1 High\) \[ADO-1\]$/m);
+    assert.equal(message.match(/^Review-Accepted$/gm).length, 2);
+    assert.match(message, /Ref:\s+[0-9a-f]{10}\n\nReview-Accepted\n/, 'blocks are separated by a blank line');
+  });
+
+  test('a justification in the older one-line form is still recognised', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    s.git(
+      work,
+      'commit',
+      '--quiet',
+      '--allow-empty',
+      '-m',
+      `chore(review): accept 1 pre-push finding(s)\n\nReview-Accepted: ${BLOCKER_ID} | High | app.js:2 | Hard-coded key | Test key only, legacy | Dev <dev@example.com>`,
+    );
+    showsAccepted(s, work);
   });
 
   test('git ai-review runs a review without pushing', () => {
@@ -268,13 +322,52 @@ describe('re-review', () => {
     assert.notEqual(result.status, 0);
   });
 
-  test('a clean re-review of the working tree still does not push the older commit', () => {
+  const fixedThenChoose = (s, work, choice) => {
+    const answers = path.join(s.dir, 'answers');
+    writeFileSync(answers, `r\n${choice}\n`);
+    return s.push(work, {
+      FAKE_FINDINGS: BLOCKER,
+      FAKE_FIXED_AFTER_FIRST: '1',
+      FAKE_APPEND: path.join(work, 'app.js'),
+      REVIEW_INTERACTIVE: '1',
+      REVIEW_TTY: answers,
+    });
+  };
+
+  test('a clean re-review offers to commit the working tree and push it', () => {
     const s = sandbox();
     const { work, remote } = s.project();
-    const result = rereviewPush(s, work, { FAKE_FIXED_AFTER_FIRST: '1' });
+    const before = s.git(work, 'rev-parse', 'HEAD');
+    const result = fixedThenChoose(s, work, 'p\nfix: remove the key');
     assert.match(result.output, /sends [0-9a-f]{8} without it/);
-    assert.notEqual(result.status, 0);
+    assert.match(result.output, /Pushed [0-9a-f]+/);
+    const head = s.git(work, 'rev-parse', 'HEAD');
+    assert.notEqual(head, before);
+    assert.equal(s.git(work, 'log', '-1', '--format=%s'), 'fix: remove the key');
+    assert.equal(s.git(remote, 'rev-parse', 'refs/heads/feature/ADO-1-x'), head, 'the new commit is on the remote');
+    assert.notEqual(result.status, 0, 'the original push, which carries the older commit, is stopped');
+  });
+
+  test('the choice to commit only leaves the push for later', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = s.git(work, 'rev-parse', 'HEAD');
+    const result = fixedThenChoose(s, work, 'c\n');
+    assert.match(result.output, /Committed [0-9a-f]+/);
+    assert.equal(s.git(work, 'log', '-1', '--format=%s'), 'fix: address AI review findings');
+    assert.notEqual(s.git(work, 'rev-parse', 'HEAD'), before);
     assert.ok(!s.pushed(remote));
+  });
+
+  test('cancelling commits and pushes nothing', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = s.git(work, 'rev-parse', 'HEAD');
+    const result = fixedThenChoose(s, work, 'q');
+    assert.match(result.output, /Push cancelled/);
+    assert.equal(s.git(work, 'rev-parse', 'HEAD'), before);
+    assert.ok(!s.pushed(remote));
+    assert.notEqual(result.status, 0);
   });
 });
 

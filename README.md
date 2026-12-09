@@ -12,6 +12,9 @@ its details, open it in VS Code, accept it with a justification, or have the AI 
 finding that is not accepted. Fixing works with the Claude CLI only: it can edit files but run no commands. Check the
 result with `git diff`, then choose "Re-review".
 
+Accepting a Critical or High finding commits your justification as a readable `Review-Accepted` block (severity,
+location, issue, JUSTIFICATION, who accepted it) and pushes it. Commits made by earlier versions are still recognised.
+
 Without a terminal (scripts, CI) the menu takes typed commands instead: `<n>`, `o <n>`, `a <n>`, `fix <n>`,
 `fix all`, `r`, `q`.
 
