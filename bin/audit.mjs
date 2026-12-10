@@ -13,6 +13,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 export const SEVERITIES = ['Low', 'Medium', 'High', 'Critical'];
 const STATUSES = ['open', 'fixed', 'accepted'];
+const SUMMARY = 'AI REVIEW SUMMARY';
 const BEGIN = '-----BEGIN AI-REVIEW-DATA-----';
 const END = '-----END AI-REVIEW-DATA-----';
 const MAX_TEXT = 500;
@@ -24,6 +25,13 @@ export const hash = (...parts) => createHash('sha1').update(parts.join('\0')).di
 
 export const emptyLog = () => ({ passes: [], issues: [] });
 export const latest = (issue) => issue.events[issue.events.length - 1];
+export const isBlocker = (issue) => issue.severity === 'High' || issue.severity === 'Critical';
+
+/** Numbers issues in the order they were first raised, the same in commit messages and descriptions. */
+export const numberIssues = (issues) =>
+  [...issues]
+    .sort((a, b) => Date.parse(a.events[0].at) - Date.parse(b.events[0].at))
+    .map((issue, index) => ({ ...issue, id: `AI-${String(index + 1).padStart(3, '0')}` }));
 
 // ---------------------------------------------------------------- offending lines
 
@@ -97,10 +105,16 @@ export function merge(...logs) {
   return { passes: [...passes.values()].sort(byTime), issues: [...issues.values()] };
 }
 
+const dataBlock = () => new RegExp(`^${BEGIN}\\r?\\n([\\s\\S]*?)\\r?\\n${END}(?:\\r?\\n)?`, 'gm');
+
+/** Removes summaries and data from a text, such as a description that GitHub filled from a commit message. */
+export const stripBlocks = (text) =>
+  text.replace(new RegExp(`^(?:${SUMMARY}\\r?\\n[\\s\\S]*?\\r?\\n)?${BEGIN}\\r?\\n[\\s\\S]*?\\r?\\n${END}(?:\\r?\\n)?`, 'gm'), '');
+
 /** Reads every data block in a stretch of commit messages. */
 export function parseLogs(messages) {
   const logs = [];
-  for (const [, json] of messages.matchAll(new RegExp(`^${BEGIN}\\r?\\n([\\s\\S]*?)\\r?\\n${END}`, 'gm'))) {
+  for (const [, json] of messages.matchAll(dataBlock())) {
     try {
       logs.push(sanitise(JSON.parse(json)));
     } catch {
@@ -108,6 +122,42 @@ export function parseLogs(messages) {
     }
   }
   return merge(...logs);
+}
+
+/**
+ * The readable half of a commit message, for repositories without the GitHub action: what `added`
+ * changes, and what is still open. `all` is the whole log, including `added`.
+ */
+export function formatSummary(all, added) {
+  const issues = numberIssues(all.issues);
+  const count = (status) => issues.filter((issue) => latest(issue).status === status).length;
+  const blockers = issues.filter((issue) => latest(issue).status === 'open' && isBlocker(issue)).length;
+  const changed = new Set(added.issues.map((issue) => issue.key));
+  const indent = ' '.repeat(8);
+
+  const entry = (issue) => {
+    const { status, commit, subject, by, reason } = latest(issue);
+    return [
+      `${issue.id}  ${status.toUpperCase().padEnd(10)}${issue.severity.padEnd(10)}${issue.title}`,
+      `${indent}${issue.file}:${issue.line}`,
+      ...(status === 'fixed' && commit ? [`${indent}Fixed in ${commit}: ${subject ?? ''}`] : []),
+      ...(status === 'accepted' ? [`${indent}Accepted by ${by ?? 'a developer'}: ${reason ?? ''}`] : []),
+    ].join('\n');
+  };
+  const section = (title, list) =>
+    list.length ? [`${title}\n${'-'.repeat(title.length)}\n${list.map(entry).join('\n\n')}`] : [];
+
+  return [
+    `${SUMMARY}\n` +
+      `Gate:    ${blockers ? `${blockers} unresolved blocker(s)` : 'no unresolved blockers'}\n` +
+      `Reviews: ${all.passes.length}\n` +
+      `Issues:  ${issues.length} raised, ${count('fixed')} fixed, ${count('accepted')} accepted, ${count('open')} open`,
+    ...section('Changed in this update', issues.filter((issue) => changed.has(issue.key))),
+    ...section(
+      'Still open from earlier',
+      issues.filter((issue) => !changed.has(issue.key) && latest(issue).status === 'open'),
+    ),
+  ].join('\n\n');
 }
 
 export const formatBlock = (log) => `${BEGIN}\n${JSON.stringify({ v: 1, ...log })}\n${END}`;

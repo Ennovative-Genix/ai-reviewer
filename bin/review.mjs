@@ -24,6 +24,7 @@ import {
   addPass,
   clean,
   formatBlock,
+  formatSummary,
   hash,
   latest,
   lineInfo,
@@ -410,7 +411,9 @@ function commitRecord(entries, branch, added) {
   const who = `${userName()} <${oneLine(git(['config', 'user.email']))}>`;
   const subject = entries.length ? acceptanceSubject(entries, ticket) : auditSubject(added, ticket);
   const blocks = entries.map((entry) => acceptanceBlock(entry, who));
-  if (added?.issues.length) blocks.push(formatBlock({ passes: added.passes, issues: added.issues }));
+  if (added?.issues.length) {
+    blocks.push(formatSummary(added.all, added), formatBlock({ passes: added.passes, issues: added.issues }));
+  }
   const message = `${subject}\n\n${blocks.join('\n\n')}\n`;
   const head = git(['rev-parse', 'HEAD']);
   const sign = tryGit(['config', '--bool', 'commit.gpgsign']) === 'true' ? ['-S'] : [];
@@ -483,7 +486,8 @@ function uncommittedAudit(target) {
     }
   }
   const known = new Set(recorded.issues.map((issue) => issue.key));
-  return { ...added, newIssues: added.issues.filter((issue) => !known.has(issue.key)).length };
+  const newIssues = added.issues.filter((issue) => !known.has(issue.key)).length;
+  return { ...added, newIssues, all: merge(recorded, added) };
 }
 
 function auditSubject(added, ticket) {

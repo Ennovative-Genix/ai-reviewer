@@ -664,7 +664,10 @@ describe('the audit log', () => {
     assert.deepEqual(statuses(log), [['open']]);
     assert.equal(log.issues[0].title, 'Weak name');
     assert.equal(log.passes[0].by, 'Dev');
-    assert.doesNotMatch(s.git(work, 'log', '-1', '--format=%B'), /const key/, 'no code is copied into the log');
+    const message = s.git(work, 'log', '-1', '--format=%B');
+    assert.doesNotMatch(message, /const key/, 'no code is copied into the log');
+    assert.match(message, /AI REVIEW SUMMARY\nGate:\s+no unresolved blockers\nReviews: 1\nIssues:\s+1 raised, 0 fixed, 0 accepted, 1 open\n/);
+    assert.match(message, /Changed in this update\n-+\nAI-001  OPEN      Low       Weak name\n {8}app\.js:2\n\n-----BEGIN AI-REVIEW-DATA/);
   });
 
   test('a clean push adds no commit', () => {
@@ -754,6 +757,10 @@ describe('the audit log', () => {
     assert.deepEqual(statuses(log), [['open', 'fixed']]);
     assert.deepEqual(log.passes.map((pass) => pass.by), ['Dev', 'Second Dev']);
     assert.match(s.git(other, 'log', '-1', '--format=%s'), /audit log, 1 fixed/);
+    assert.match(
+      s.git(other, 'log', '-1', '--format=%B'),
+      /AI-001  FIXED     Low       Weak name\n {8}app\.js:2\n {8}Fixed in [0-9a-f]+: fix: drop the key\n/,
+    );
   });
 
   test('aireview.auditLog=false adds no commit', () => {

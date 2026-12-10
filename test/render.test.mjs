@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe as suite, test } from 'node:test';
 import { START, STOP, describe, render, splice } from '../actions/audit-log/render.mjs';
-import { formatBlock, parseLogs } from '../bin/audit.mjs';
+import { formatBlock, formatSummary, parseLogs } from '../bin/audit.mjs';
 
 const at = (minute) => new Date(Date.UTC(2026, 11, 10, 12, minute)).toISOString();
 const pass = (id, minute, by = 'Dev A') => ({ id, commit: `c0ffee${id}`, at: at(minute), by });
@@ -28,14 +28,25 @@ const second = {
 const log = parseLogs(`${commit(second)}\n${commit(first)}`);
 
 suite('the PR description', () => {
-  test('merges commits, numbers issues and separates what is new', () => {
-    const text = render(log);
-    assert.match(text, /2 passes · 3 raised: 1 fixed, 0 accepted, 2 open · no open blockers/);
-    assert.match(text, /### New in the latest pass\n- \*\*AI-3 Medium:\*\* Query in a loop \(`src\/app\.ts:7`\)\. Open\./);
-    assert.match(text, /### Open\n- \*\*AI-2 Low:\*\* Weak name .* Raised in pass 1\./);
-    assert.match(text, /### Fixed\n- \*\*AI-1 High:\*\* No signature check .* Fixed in a1b2c3d, "add guard"\./);
-    assert.doesNotMatch(text, /### Accepted/);
-    assert.match(text, /Pass 2, Dev B, c0ffeep2, 2026-12-10 12:02 UTC: 1 new, 1 fixed/);
+  test('merges commits and shows the header, scorecard, ledger and passes', () => {
+    const text = render(log, { branch: 'feat/x', base: 'development' });
+    assert.match(text, /^# AI Local Code Review Audit Log\n\*\*Branch:\*\* `feat\/x` \| \*\*Base:\*\* `development` \| /);
+    assert.match(text, /\*\*Last Recorded Run:\*\* 2026-12-10 17:32 IST/);
+    assert.match(text, /\*\*Review Passes:\*\* 2 \| \*\*Final Gate Status:\*\* ✅ Ready for Human Review \(0 Unresolved Blockers\)/);
+    assert.match(text, /\| \*\*Total Issues Raised\*\* \| 3 \| 2 in Pass 1, 1 in later passes \|/);
+    assert.match(text, /\| \*\*Accepted \(Won't Fix\)\*\* \| 0 \| — \|/);
+    assert.match(text, /\| \*\*Open \/ Remaining\*\* \| 2 \| 1 Medium, 1 Low \|/);
+    assert.match(
+      text,
+      /\| \*\*AI-001\*\* \| 🟠 High \| `src\/app\.ts:7` \| No signature check \| Pass 1 \| ✅ \*\*Fixed\*\* \| add guard \(a1b2c3d\)\. Verified in Pass 2\. \|/,
+    );
+    assert.match(text, /#### Pass 1: Initial Local Scan \(`commit c0ffeep1`\)[\s\S]*\*\*Raised:\*\* `AI-001` \(High\), `AI-002` \(Low\)\n\* \*\*Result:\*\* 1 blocker open, 1 other issue open\./);
+    assert.match(
+      text,
+      /#### Pass 2: Re-Review[\s\S]*_Dev B · 2026-12-10 17:32 IST_[\s\S]*\*\*Verified Fixed:\*\* `AI-001`\n\* \*\*New Issues Flagged:\*\* `AI-003` \(Medium\)\n\* \*\*Result:\*\* No blockers; 2 issues open\./,
+    );
+    assert.match(render(log, { timeZone: 'UTC' }), /2026-12-10 12:02 UTC/);
+    assert.match(render(log, { timeZone: 'Not/AZone' }), /12:02 UTC/);
   });
 
   test('shows open blockers and justifications', () => {
@@ -46,19 +57,22 @@ suite('the PR description', () => {
         issue('b', 'High', 'No test', [event('p1', 'accepted', 1, { by: 'Dev A', reason: 'Covered by e2e' })]),
       ],
     });
-    assert.match(text, /\*\*1 open blocker\*\*/);
-    assert.match(text, /Accepted by Dev A: "Covered by e2e"/);
+    assert.match(text, /⛔ 1 Unresolved Blocker/);
+    assert.match(text, /⚪ \*\*Accepted\*\* \| \*\*Dev Note \(Dev A\):\*\* Covered by e2e \|/);
   });
 
-  test('stays short after many passes and issues', () => {
+  test('collapses older passes, and shortens the ledger when space runs out', () => {
     const passes = Array.from({ length: 30 }, (_, i) => pass(`p${i}`, i));
     const issues = passes.map((p, i) =>
       issue(`k${i}`, 'Low', `Issue ${i}`, [event(p.id, 'open', i), event(p.id, 'fixed', i)]),
     );
-    const text = render({ passes, issues });
-    assert.match(text, /<summary>Fixed earlier \(19\)<\/summary>/);
-    assert.match(text, /<summary>Older passes \(25\)<\/summary>/);
-    assert.doesNotMatch(render({ passes, issues }, { compact: true }), /Older passes|Fixed earlier/);
+    const full = render({ passes, issues });
+    assert.match(full, /<summary>Older passes \(25\)<\/summary>/);
+    assert.equal(full.match(/^\| \*\*AI-/gm).length, 30);
+    const compact = render({ passes, issues }, { compact: true });
+    assert.doesNotMatch(compact, /Older passes/);
+    assert.equal(compact.match(/^\| \*\*AI-/gm).length, 10);
+    assert.match(compact, /20 earlier fixed issues left out/);
   });
 
   test("keeps the author's text, and replaces its own part on the next run", () => {
@@ -71,6 +85,24 @@ suite('the PR description', () => {
     assert.equal(twice.split(START).length, 2);
     assert.equal(describe(twice, log), twice);
     assert.equal(splice('', 'x'), `${START}\nx\n${STOP}`);
+  });
+
+  test('writes a readable summary: what changed, then what is still open', () => {
+    const text = formatSummary(log, second);
+    assert.match(text, /Issues:  3 raised, 1 fixed, 0 accepted, 2 open/);
+    assert.match(
+      text,
+      /Changed in this update\n-+\nAI-001  FIXED     High      No signature check\n {8}src\/app\.ts:7\n {8}Fixed in a1b2c3d: add guard\n\nAI-003  OPEN/,
+    );
+    assert.match(text, /Still open from earlier\n-+\nAI-002  OPEN      Low       Weak name/);
+  });
+
+  test('removes raw data that GitHub copied from a commit message', () => {
+    const message = `${formatSummary(log, first)}\n\n${formatBlock(first)}`;
+    const prefilled = `Notes.\r\n\r\n${message.replaceAll('\n', '\r\n')}\r\n`;
+    const text = describe(prefilled, log);
+    assert.doesNotMatch(text, /AI-REVIEW-DATA|AI REVIEW SUMMARY|Still open from earlier/);
+    assert.ok(text.startsWith(`Notes.\n\n${START}`));
   });
 
   test('defuses mentions, links, HTML, closing keywords and the markers', () => {

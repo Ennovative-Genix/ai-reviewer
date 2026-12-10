@@ -4,10 +4,14 @@ inputs:
   github-token:
     description: A token that may edit the pull request.
     required: true
+  timezone:
+    description: Time zone for the times shown, such as Asia/Kolkata or UTC.
+    default: Asia/Kolkata
 runs:
   using: composite
   steps:
     - shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEW_TIMEZONE: ${{ inputs.timezone }}
       run: node "$GITHUB_ACTION_PATH/render.mjs"

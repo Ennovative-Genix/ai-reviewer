@@ -34,6 +34,13 @@ line moved to another file can show as fixed.
 Actions → General → Access). The action replaces only its own part of the description, between the `ai-review:start`
 and `ai-review:end` comments. Pull requests from forks are skipped.
 
+The section is an audit log: a header with the gate status, a summary scorecard, a ledger of every issue with its
+status and resolution, and the review passes in order. Times are shown in `Asia/Kolkata`; change it with the action's
+`timezone` input.
+
+**Without the action,** read the commit message: it starts with an `AI REVIEW SUMMARY` (gate status, counts, what
+changed and what is still open), followed by the same data as JSON, which the action reads.
+
 A squash merge may copy the data into the merge commit message, and rewriting pushed history can drop earlier records.
 The history helps reviewers; anyone who can push can write it, so it is not a gate.
 
