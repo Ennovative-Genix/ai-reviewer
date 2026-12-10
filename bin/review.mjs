@@ -10,6 +10,9 @@
  * Critical and High findings block the push unless the developer accepts them with a
  * justification, which is recorded as `Review-Accepted:` lines in an empty commit. The same commit
  * carries the audit log (see audit.mjs), which a GitHub action writes into the PR description.
+ *
+ * A failing AI tool (usage limit, sign-in, timeout, unreadable answer) does not block a push: it
+ * goes through unreviewed, and the failure is recorded. A broken setup still blocks.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,6 +26,7 @@ import {
   SEVERITIES,
   addPass,
   clean,
+  errorText,
   formatBlock,
   formatSummary,
   hash,
@@ -65,6 +69,9 @@ const paint = (code, text) => (color ? `\x1b[${code}m${text}\x1b[0m` : text);
 const SEVERITY_COLOR = { Critical: '1;31', High: '31', Medium: '33', Low: '2' };
 const SEVERITY_ICON = { Critical: '🔴', High: '🟠', Medium: '🟡', Low: '⚪' };
 const VERDICT_ICON = { 'DO NOT PUSH': '⛔', 'READY WITH COMMENTS': '⚠️', 'READY TO PUSH': '✅' };
+
+/** The AI tool failed, as opposed to this gate or its setup. */
+class AiFailure extends Error {}
 
 // Set by main() once we know we are inside a repository.
 let root;
@@ -315,18 +322,23 @@ async function review(target, change, accepted, { fresh }) {
   writeFileSync(instructionsFile, instructions);
 
   console.log(`${adapter.name} is reviewing the change, this can take a few minutes ...`);
-  const output = validate(
-    await adapter.review({
-      bin,
-      model,
-      instructions,
-      prompt: `Read the file ${instructionsFile} and follow it exactly. It is your complete task.`,
-      schema: SCHEMA,
-      stateDir,
-      timeout: TIMEOUT_MS,
-    }),
-    adapter.name,
-  );
+  let output;
+  try {
+    output = validate(
+      await adapter.review({
+        bin,
+        model,
+        instructions,
+        prompt: `Read the file ${instructionsFile} and follow it exactly. It is your complete task.`,
+        schema: SCHEMA,
+        stateDir,
+        timeout: TIMEOUT_MS,
+      }),
+      adapter.name,
+    );
+  } catch (error) {
+    throw new AiFailure(error.message);
+  }
   const result = { summary: clean(output.summary), findings: output.findings.map((f) => normalise(f, target)) };
   writeFileSync(cacheFile, JSON.stringify(result, null, 2));
   return { key, ...result };
@@ -411,7 +423,7 @@ function commitRecord(entries, branch, added) {
   const who = `${userName()} <${oneLine(git(['config', 'user.email']))}>`;
   const subject = entries.length ? acceptanceSubject(entries, ticket) : auditSubject(added, ticket);
   const blocks = entries.map((entry) => acceptanceBlock(entry, who));
-  if (added?.issues.length) {
+  if (worthRecording(added)) {
     blocks.push(formatSummary(added.all, added), formatBlock({ passes: added.passes, issues: added.issues }));
   }
   const message = `${subject}\n\n${blocks.join('\n\n')}\n`;
@@ -490,14 +502,65 @@ function uncommittedAudit(target) {
   return { ...added, newIssues, all: merge(recorded, added) };
 }
 
+/** Whether the audit log has something that deserves a commit: a change to an issue, or a failed review. */
+const worthRecording = (added) =>
+  Boolean(added) && (added.issues.length > 0 || added.passes.some((pass) => pass.error));
+
 function auditSubject(added, ticket) {
+  const suffix = ticket ? ` [${ticket}]` : '';
+  if (added.all.passes.at(-1)?.error) return `chore(review): not reviewed, AI review failed${suffix}`;
+  const failed = added.passes.filter((pass) => pass.error).length;
   const fixed = added.issues.filter((issue) => latest(issue).status === 'fixed').length;
-  const counts = [added.newIssues && `${added.newIssues} new`, fixed && `${fixed} fixed`].filter(Boolean);
-  return `chore(review): audit log, ${counts.join(', ') || 'update'}${ticket ? ` [${ticket}]` : ''}`;
+  const counts = [
+    added.newIssues && `${added.newIssues} new`,
+    fixed && `${fixed} fixed`,
+    failed && `${failed} failed review(s)`,
+  ].filter(Boolean);
+  return `chore(review): audit log, ${counts.join(', ') || 'update'}${suffix}`;
 }
 
 /** A commit can only be added to a push of the branch that is checked out. */
 const onCheckedOutBranch = (target) => tryGit(['rev-parse', '--abbrev-ref', 'HEAD']) === target.branch;
+
+/** Stopping a push to add a commit needs a developer who can see why, and one branch to push. */
+const canAddCommit = (target, single) =>
+  hookMode && interactive && single && onCheckedOutBranch(target) && target.sha === git(['rev-parse', 'HEAD']);
+
+// ---------------------------------------------------------------- failed reviews
+
+/** Notes that a push went out unreviewed. One note per change, so that a retried push adds no more. */
+function recordFailure(target, change, failure) {
+  const unpushed = loadUnpushed(auditFile(), target.branch);
+  const pass = {
+    id: hash('failed', change.diff).slice(0, 8),
+    commit: git(['rev-parse', '--short', target.sha]),
+    at: new Date().toISOString(),
+    by: userName(),
+    error: errorText(failure.message),
+  };
+  saveUnpushed(auditFile(), target.branch, merge(unpushed, { passes: [pass], issues: [] }));
+}
+
+/** Lets the push through without a review, adding a commit that says so where one can be added. */
+function pushUnreviewed(target, single, change, failure) {
+  console.log(paint('1;33', `\nAI review could not run: ${failure.message}`));
+  console.log(paint('1;33', 'The push continues WITHOUT a review.'));
+  // Replaces the report of an earlier review, which would otherwise look like this one's.
+  writeFileSync(
+    path.join(stateDir, REPORT_NAME),
+    `# ⚠️ NOT REVIEWED\n\n**Branch:** \`${target.branch}\`\n\nThe AI review failed, so the push was not blocked.\n\n` +
+      `${fenced(clean(failure.message))}\n`,
+  );
+  if (!auditEnabled()) return true;
+  recordFailure(target, change, failure);
+  if (!canAddCommit(target, single)) return true;
+  const added = uncommittedAudit(target);
+  if (!worthRecording(added)) return true;
+  const commit = commitRecord([], target.branch, added);
+  console.log(paint('32', `\nThe failed review is recorded in commit ${commit.slice(0, 8)}.`));
+  pushHead(target);
+  return false;
+}
 
 // ---------------------------------------------------------------- presentation
 
@@ -717,7 +780,7 @@ async function commitAndPush(target, single, entries) {
   // Justifications go on top of the code they are about. History alone can wait for a push.
   const record = entries.length || (choice === 'push' && single && onCheckedOutBranch(target));
   const added = record ? uncommittedAudit(target) : null;
-  if (entries.length || added?.issues.length) {
+  if (entries.length || worthRecording(added)) {
     const commit = commitRecord(entries, target.branch, added);
     if (entries.length) console.log(paint('32', `Justifications recorded in commit ${commit.slice(0, 8)}.`));
   }
@@ -732,6 +795,7 @@ async function commitAndPush(target, single, entries) {
 /** Returns true when the push (or the manual review) may proceed. `single` is false for a multi-branch push. */
 async function gate(target, single) {
   let fresh = false;
+  let last; // the latest review that worked
   for (;;) {
     const change = collectChange(target);
     if (!change.diff && !change.history) {
@@ -740,11 +804,21 @@ async function gate(target, single) {
     }
     console.log(`\n${paint('1', target.branch)}: ${change.commits} commit(s) against ${change.label}`);
 
-    const recorded = acceptancesFrom(change.messages);
-    const result = await review(target, change, recorded, { fresh });
-    const findings = [...result.findings, ...(await localChecks(target, result.key))].sort(
-      (a, b) => SEVERITIES.indexOf(b.severity) - SEVERITIES.indexOf(a.severity),
-    );
+    try {
+      const recorded = acceptancesFrom(change.messages);
+      const result = await review(target, change, recorded, { fresh });
+      const findings = [...result.findings, ...(await localChecks(target, result.key))].sort(
+        (a, b) => SEVERITIES.indexOf(b.severity) - SEVERITIES.indexOf(a.severity),
+      );
+      last = { target, recorded, result, findings };
+    } catch (error) {
+      if (!hookMode || !(error instanceof AiFailure)) throw error;
+      if (!last) return pushUnreviewed(target, single, change, error);
+      // A failing re-review must not wave through what the review before it found.
+      console.log(paint('33', `\nThe re-review failed: ${error.message}\nThe findings of the last review still stand.`));
+      target = last.target;
+    }
+    const { recorded, result, findings } = last;
 
     const pending = readPending();
     const accepted = new Map(recorded);
@@ -789,11 +863,9 @@ async function gate(target, single) {
     const toRecord = findings.filter((f) => isBlocking(f) && !covers(recorded.get(f.id), f));
     if (!toRecord.length) {
       if (target.pushedSha) return commitAndPush(target, single, []);
-      // Stopping the push to add a commit needs a developer who can see why, and one branch to push.
-      if (!hookMode || !interactive || !single || !onCheckedOutBranch(target)) return true;
-      if (target.sha !== git(['rev-parse', 'HEAD'])) return true;
+      if (!canAddCommit(target, single)) return true;
       const added = uncommittedAudit(target);
-      if (!added?.issues.length) {
+      if (!worthRecording(added)) {
         saveUnpushed(auditFile(), target.branch, null);
         return true;
       }

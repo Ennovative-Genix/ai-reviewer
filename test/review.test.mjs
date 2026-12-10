@@ -28,7 +28,11 @@ if (process.env.FAKE_COMMIT && calls === 1) {
 }
 const findings = process.env.FAKE_FIXED_AFTER_FIRST && calls > 1 ? [] : JSON.parse(process.env.FAKE_FINDINGS || '[]');
 const review = { summary: 'Adds a line.', findings };
-if (process.env.FAKE_MODE === 'hang') setTimeout(() => {}, 60000);
+if (process.env.FAKE_MODE === 'limit' || (process.env.FAKE_LIMIT_AFTER_FIRST && calls > 1)) {
+  console.log(JSON.stringify({ is_error: true, result: "You've hit your usage limit (api_key=abcd1234efgh) #12" }));
+  process.exit(1);
+}
+else if (process.env.FAKE_MODE === 'hang') setTimeout(() => {}, 60000);
 else if (process.env.FAKE_MODE === 'garbage') console.log('not json');
 else if (args.includes('--setting-sources')) console.log(JSON.stringify({ structured_output: review }));
 else if (args.includes('--print-timeout')) console.log(JSON.stringify({ status: 'SUCCESS', structured_output: review }));
@@ -168,13 +172,14 @@ describe('each AI tool', () => {
       assert.ok(!s.pushed(remote));
     });
 
-    test(`${tool}: an unreadable answer blocks the push`, () => {
+    test(`${tool}: an unreadable answer does not block the push, and is not read as clean`, () => {
       const s = sandbox({ tool });
       const { work, remote } = s.project();
       const result = s.push(work, { FAKE_MODE: 'garbage' });
-      assert.notEqual(result.status, 0);
-      assert.match(result.output, /could not run/);
-      assert.ok(!s.pushed(remote));
+      assert.equal(result.status, 0, result.output);
+      assert.match(result.output, /could not run[\s\S]*WITHOUT a review/);
+      assert.doesNotMatch(result.output, /READY TO PUSH/);
+      assert.ok(s.pushed(remote));
     });
   }
 
@@ -188,12 +193,13 @@ describe('each AI tool', () => {
     assert.match(input, /SKILL-MARKER/);
   });
 
-  test('a hanging CLI is stopped and blocks the push', () => {
+  test('a hanging CLI is stopped, and the push continues', () => {
     const s = sandbox();
-    const { work } = s.project();
+    const { work, remote } = s.project();
     const result = s.push(work, { FAKE_MODE: 'hang', REVIEW_TIMEOUT_MS: '1000' });
-    assert.notEqual(result.status, 0);
+    assert.equal(result.status, 0, result.output);
     assert.match(result.output, /timed out/);
+    assert.ok(s.pushed(remote));
   });
 });
 
@@ -770,6 +776,91 @@ describe('the audit log', () => {
     const before = head(s, work);
     assert.equal(s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) }).status, 0);
     assert.equal(head(s, work), before);
+  });
+});
+
+describe('when the AI tool fails', () => {
+  const branch = 'refs/heads/feature/ADO-1-x';
+  const terminal = (s, text = 'q\n') => {
+    const file = path.join(s.dir, 'answers');
+    writeFileSync(file, text);
+    return { REVIEW_INTERACTIVE: '1', REVIEW_TTY: file };
+  };
+  const limit = (s) => ({ FAKE_MODE: 'limit', ...terminal(s) });
+  const message = (s, work) => s.git(work, 'log', '-1', '--format=%B');
+  const head = (s, repo, ref = 'HEAD') => s.git(repo, 'rev-parse', ref);
+
+  test('the error is committed and the push goes on', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = head(s, work);
+    const result = s.push(work, limit(s));
+    assert.match(result.output, /usage limit[\s\S]*WITHOUT a review[\s\S]*Pushed [0-9a-f]+/);
+    assert.equal(head(s, work, 'HEAD~1'), before);
+    assert.equal(head(s, remote, branch), head(s, work));
+
+    const text = message(s, work);
+    assert.match(text, /^chore\(review\): not reviewed, AI review failed \[ADO-1\]$/m);
+    assert.match(text, /Gate:\s+NOT REVIEWED, the AI review failed\n/);
+    assert.match(text, /Not reviewed \(the AI review failed\)\n-+\n[0-9a-f]+  Dev\n {8}Claude did not return a review: You've hit your usage limit/);
+    assert.doesNotMatch(text, /abcd1234efgh|#12/, 'secrets and issue numbers are taken out');
+    assert.equal(parseLogs(text).passes[0].error.includes('usage limit'), true);
+    const report = readFileSync(path.join(work, '.git/ai-review/ai-review-report.md'), 'utf8');
+    assert.match(report, /^# .*NOT REVIEWED/);
+  });
+
+  test('without a terminal the push goes through as it is, and the failure is recorded later', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = head(s, work);
+    assert.equal(s.push(work, { FAKE_MODE: 'limit' }).status, 0);
+    assert.equal(head(s, remote, branch), before);
+
+    s.commit(work, 'other.js', 'const b = 2;\n');
+    s.push(work, terminal(s));
+    assert.match(message(s, work), /^chore\(review\): audit log, 1 failed review\(s\)/);
+    assert.match(message(s, work), /Gate:\s+no unresolved blockers; 1 earlier review run\(s\) failed/);
+  });
+
+  test('retrying a push that failed after the commit adds no second one', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const hook = path.join(remote, 'hooks/pre-receive');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+    s.git(remote, 'config', 'core.hooksPath', path.dirname(hook));
+    assert.match(s.push(work, limit(s)).output, /The push failed/);
+    const recorded = head(s, work);
+    rmSync(hook);
+    assert.equal(s.push(work, limit(s)).status, 0);
+    assert.equal(head(s, work), recorded);
+    assert.equal(head(s, remote, branch), recorded);
+  });
+
+  test('a failing re-review does not lift the findings that block the push', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const result = s.push(work, { FAKE_FINDINGS: BLOCKER, FAKE_LIMIT_AFTER_FIRST: '1', ...terminal(s, 'r\nq\n') });
+    assert.match(result.output, /re-review failed[\s\S]*still stand[\s\S]*block this push/);
+    assert.notEqual(result.status, 0);
+    assert.ok(!s.pushed(remote));
+  });
+
+  test('git ai-review, which pushes nothing, still reports the error', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const result = s.run('git', ['ai-review'], work, { FAKE_MODE: 'limit' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /could not run: .*usage limit/);
+  });
+
+  test('aireview.auditLog=false lets the push through with no commit', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    s.git(work, 'config', 'aireview.auditLog', 'false');
+    const before = head(s, work);
+    assert.equal(s.push(work, limit(s)).status, 0);
+    assert.equal(head(s, remote, branch), before);
   });
 });
 

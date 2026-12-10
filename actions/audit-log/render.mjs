@@ -72,6 +72,7 @@ export function render({ passes, issues }, { compact = false, branch, base, time
   const [open, fixed, accepted] = ['open', 'fixed', 'accepted'].map(withStatus);
   const blockers = open.filter(isBlocker).length;
   const later = numbered.filter((issue) => issue.found > 1);
+  const failed = passes.filter((pass) => pass.error).length;
 
   const header = [
     '# AI Local Code Review Audit Log',
@@ -85,7 +86,11 @@ export function render({ passes, issues }, { compact = false, branch, base, time
     `**Review Passes:** ${passes.length} | **Final Gate Status:** ` +
       (blockers
         ? `⛔ ${plural(blockers, 'Unresolved Blocker')}`
-        : '✅ Ready for Human Review (0 Unresolved Blockers)'),
+        : failed
+          ? '⚠️ Review Incomplete'
+          : '✅ Ready for Human Review (0 Unresolved Blockers)') +
+      (failed ? '  ' : ''),
+    ...(failed ? [`⚠️ **${plural(failed, 'review run')} failed.** That code was pushed without an AI review.`] : []),
   ];
 
   const openBySeverity = ['Critical', 'High', 'Medium', 'Low']
@@ -120,8 +125,7 @@ export function render({ passes, issues }, { compact = false, branch, base, time
   const dropped = new Set(
     compact ? [...fixed].sort((a, b) => Date.parse(latest(b).at) - Date.parse(latest(a).at)).slice(SHOWN_FIXED) : [],
   );
-  const ledger = [
-    '### Issue Lifecycle Ledger',
+  const table = [
     row('ID', 'Severity', 'Location', 'Issue Raised by AI', 'Pass Found', 'Current Status', 'Dev Action / Resolution Commit'),
     row(':---', ':---', ':---', ':---', ':---:', ':---', ':---'),
     ...numbered
@@ -139,9 +143,18 @@ export function render({ passes, issues }, { compact = false, branch, base, time
       ),
     ...(dropped.size ? ['', `_${plural(dropped.size, 'earlier fixed issue')} left out to fit the description._`] : []),
   ];
+  const ledger = ['### Issue Lifecycle Ledger', ...(numbered.length ? table : ['No issues recorded.'])];
 
   const passSection = (pass) => {
     const number = passNumber.get(pass.id);
+    const heading = (title) => [
+      `#### Pass ${number}: ${title} (${code(`commit ${pass.commit}`)})`,
+      `_${safe(pass.by)} · ${formatTime(pass.at, timeZone)}_`,
+      '',
+    ];
+    if (pass.error) {
+      return [...heading('AI Review Failed'), `* **Not reviewed:** ${safe(pass.error)}`, ''].join('\n');
+    }
     const flagged = [];
     const verified = [];
     const skipped = [];
@@ -167,9 +180,7 @@ export function render({ passes, issues }, { compact = false, branch, base, time
         : 'No open issues.';
     const item = (label, ids) => (ids.length ? [`* **${label}:** ${ids.join(', ')}`] : []);
     return [
-      `#### Pass ${number}: ${number === 1 ? 'Initial Local Scan' : 'Re-Review'} (${code(`commit ${pass.commit}`)})`,
-      `_${safe(pass.by)} · ${formatTime(pass.at, timeZone)}_`,
-      '',
+      ...heading(number === 1 ? 'Initial Local Scan' : 'Re-Review'),
       ...item('Verified Fixed', verified),
       ...item('Accepted (Skipped)', skipped),
       ...item('Reopened', reopened),
@@ -225,7 +236,9 @@ async function main() {
     maxBuffer: 256 * 1024 * 1024,
   });
   const log = parseLogs(messages);
-  if (!log.issues.length) return console.log('No review history in these commits.');
+  if (!log.issues.length && !log.passes.some((pass) => pass.error)) {
+    return console.log('No review history in these commits.');
+  }
 
   const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/pulls/${pr.number}`;
   const request = async (options = {}) => {

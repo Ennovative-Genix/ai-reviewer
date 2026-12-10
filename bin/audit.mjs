@@ -2,7 +2,7 @@
  * The review audit log: what the AI raised and what became of it. It travels in commit messages,
  * so that every developer on a branch, and the GitHub action that renders it, read the same data.
  *
- *   passes: [{ id, commit, at, by }]
+ *   passes: [{ id, commit, at, by, error? }]    `error` marks a push whose AI review failed
  *   issues: [{ key, severity, file, line, lineHash, lineCount, title, events }]
  *   events: [{ pass, status: open | fixed | accepted, at, by?, reason?, commit?, subject? }]
  *
@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 
 export const SEVERITIES = ['Low', 'Medium', 'High', 'Critical'];
 const STATUSES = ['open', 'fixed', 'accepted'];
@@ -17,6 +18,7 @@ const SUMMARY = 'AI REVIEW SUMMARY';
 const BEGIN = '-----BEGIN AI-REVIEW-DATA-----';
 const END = '-----END AI-REVIEW-DATA-----';
 const MAX_TEXT = 500;
+const MAX_ERROR = 200;
 
 // Model output goes to a terminal and into a commit message: drop control characters.
 export const clean = (value) => String(value ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
@@ -32,6 +34,21 @@ export const numberIssues = (issues) =>
   [...issues]
     .sort((a, b) => Date.parse(a.events[0].at) - Date.parse(b.events[0].at))
     .map((issue, index) => ({ ...issue, id: `AI-${String(index + 1).padStart(3, '0')}` }));
+
+/**
+ * An AI tool's error, made fit for a commit message: it may quote anything, so it is cut short,
+ * with likely secrets, the home folder, @mentions and #numbers taken out.
+ */
+export const errorText = (message) =>
+  oneLine(message)
+    .replaceAll(homedir(), '~')
+    .replace(/\b(sk-|ghp_|gho_|ghs_|github_pat_|AKIA|xox[abp]-)[\w-]{8,}/g, '[redacted]')
+    .replace(/\b(bearer )[\w.~+/=-]{8,}/gi, '$1[redacted]')
+    .replace(/((?:token|key|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}]{8,}/gi, '$1[redacted]')
+    .replace(/[\w+-]{32,}/g, '[redacted]')
+    .replaceAll('@', '(at)')
+    .replace(/#(?=\d)/g, 'no. ')
+    .slice(0, MAX_ERROR);
 
 // ---------------------------------------------------------------- offending lines
 
@@ -63,7 +80,7 @@ function sanitise(data) {
   if (data?.v !== 1 || !Array.isArray(data.passes) || !Array.isArray(data.issues)) return emptyLog();
   const passes = data.passes
     .filter((p) => typeof p?.id === 'string' && validDate(p.at))
-    .map((p) => ({ id: text(p.id), commit: text(p.commit), at: p.at, by: text(p.by) }));
+    .map((p) => ({ id: text(p.id), commit: text(p.commit), at: p.at, by: text(p.by), ...optional(p, ['error']) }));
   const issues = data.issues.flatMap((issue) => {
     if (typeof issue?.key !== 'string' || !SEVERITIES.includes(issue.severity) || !Array.isArray(issue.events)) return [];
     const events = issue.events
@@ -134,6 +151,14 @@ export function formatSummary(all, added) {
   const blockers = issues.filter((issue) => latest(issue).status === 'open' && isBlocker(issue)).length;
   const changed = new Set(added.issues.map((issue) => issue.key));
   const indent = ' '.repeat(8);
+  const failed = all.passes.filter((pass) => pass.error);
+  const blocking = blockers ? `${blockers} unresolved blocker(s)` : 'no unresolved blockers';
+  const gate = all.passes.at(-1)?.error
+    ? `NOT REVIEWED, the AI review failed${blockers ? `; ${blocking}` : ''}`
+    : `${blocking}${failed.length ? `; ${failed.length} earlier review run(s) failed` : ''}`;
+  const notReviewed = added.passes
+    .filter((pass) => pass.error)
+    .map((pass) => `${pass.commit}  ${pass.by}\n${indent}${pass.error}`);
 
   const entry = (issue) => {
     const { status, commit, subject, by, reason } = latest(issue);
@@ -144,14 +169,15 @@ export function formatSummary(all, added) {
       ...(status === 'accepted' ? [`${indent}Accepted by ${by ?? 'a developer'}: ${reason ?? ''}`] : []),
     ].join('\n');
   };
-  const section = (title, list) =>
-    list.length ? [`${title}\n${'-'.repeat(title.length)}\n${list.map(entry).join('\n\n')}`] : [];
+  const heading = (title) => `${title}\n${'-'.repeat(title.length)}`;
+  const section = (title, list) => (list.length ? [`${heading(title)}\n${list.map(entry).join('\n\n')}`] : []);
 
   return [
     `${SUMMARY}\n` +
-      `Gate:    ${blockers ? `${blockers} unresolved blocker(s)` : 'no unresolved blockers'}\n` +
+      `Gate:    ${gate}\n` +
       `Reviews: ${all.passes.length}\n` +
       `Issues:  ${issues.length} raised, ${count('fixed')} fixed, ${count('accepted')} accepted, ${count('open')} open`,
+    ...(notReviewed.length ? [`${heading('Not reviewed (the AI review failed)')}\n${notReviewed.join('\n\n')}`] : []),
     ...section('Changed in this update', issues.filter((issue) => changed.has(issue.key))),
     ...section(
       'Still open from earlier',

@@ -14,6 +14,16 @@ its details, open it in VS Code or accept it with a justification. Fix findings 
 Accepting a Critical or High finding commits your justification as a readable `Review-Accepted` block (severity,
 location, issue, JUSTIFICATION, who accepted it) and pushes it. Commits made by earlier versions are still recognised.
 
+## When the AI tool fails
+
+A usage limit, an expired sign-in, a timeout or an unreadable answer does **not** block your push: it goes through
+**without a review**. In a terminal, the tool adds a `not reviewed, AI review failed` commit with the error and pushes
+it (Git then reports "failed to push" for your original command). Elsewhere, such as a GUI client, the push goes through
+unchanged and the failure is recorded with a later push. The PR description shows the gate as incomplete.
+
+The code from such a push is not reviewed later by itself. These still block: findings from an earlier review in the same
+run, a missing skill file or AI tool setting, and any error from `git ai-review`, which pushes nothing.
+
 ## Review history in the pull request
 
 The tool records what the AI raised and what became of it (open, fixed with the fixing commit, or accepted with the

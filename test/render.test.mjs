@@ -61,6 +61,15 @@ suite('the PR description', () => {
     assert.match(text, /⚪ \*\*Accepted\*\* \| \*\*Dev Note \(Dev A\):\*\* Covered by e2e \|/);
   });
 
+  test('says when a review run failed, also with no issues', () => {
+    const text = render({ passes: [{ ...pass('p1', 1), error: 'Claude: usage limit @team' }], issues: [] });
+    assert.match(text, /\*\*Final Gate Status:\*\* ⚠️ Review Incomplete/);
+    assert.match(text, /1 review run failed\.\*\* That code was pushed without an AI review/);
+    assert.match(text, /#### Pass 1: AI Review Failed[\s\S]*\*\*Not reviewed:\*\* Claude: usage limit/);
+    assert.match(text, /No issues recorded\./);
+    assert.doesNotMatch(text, /@team|No open issues|Ready for Human Review/);
+  });
+
   test('collapses older passes, and shortens the ledger when space runs out', () => {
     const passes = Array.from({ length: 30 }, (_, i) => pass(`p${i}`, i));
     const issues = passes.map((p, i) =>
