@@ -19,6 +19,6 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: Ennovative-Genix/ai-reviewer/actions/audit-log@main
+      - uses: Ennovative-Genix/ai-reviewer/actions/audit-log@development
         with:
           github-token: ${{ github.token }}
