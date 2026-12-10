@@ -7,16 +7,16 @@ export const canSelect = () => Boolean(process.stdin.isTTY && process.stdout.isT
  * Shows `options` ({ label, color?, value }) and resolves to the chosen one, or to null when the
  * developer cancels with Esc, q or Ctrl+C. The list is removed from the screen afterwards.
  */
-export function choose(title, options, { initial = 0 } = {}) {
-  const { stdin, stdout } = process;
+export function choose(title, options, { initial = 0, output = process.stdout } = {}) {
+  const { stdin } = process;
   return new Promise((resolve) => {
     let index = Math.min(initial, options.length - 1);
     let drawn = 0;
     const fit = (text) => {
-      const width = Math.max(20, (stdout.columns || 100) - 1);
+      const width = Math.max(20, (output.columns || 100) - 1);
       return text.length > width ? `${text.slice(0, width - 1)}…` : text;
     };
-    const clear = () => drawn && stdout.write(`\x1b[${drawn}A\r\x1b[J`);
+    const clear = () => drawn && output.write(`\x1b[${drawn}A\r\x1b[J`);
 
     const draw = () => {
       clear();
@@ -25,7 +25,7 @@ export function choose(title, options, { initial = 0 } = {}) {
         return i === index ? `\x1b[7m${row}\x1b[0m` : option.color ? `\x1b[${option.color}m${row}\x1b[0m` : row;
       });
       const lines = [`\x1b[1m${fit(title)}\x1b[0m`, ...rows, '\x1b[2m↑/↓ move · Enter select · Esc back\x1b[0m'];
-      stdout.write(`${lines.join('\n')}\n`);
+      output.write(`${lines.join('\n')}\n`);
       drawn = lines.length;
     };
 
@@ -34,7 +34,7 @@ export function choose(title, options, { initial = 0 } = {}) {
       stdin.setRawMode(false);
       stdin.pause();
       clear();
-      stdout.write('\x1b[?25h');
+      output.write('\x1b[?25h');
       resolve(value);
     };
 
@@ -49,7 +49,7 @@ export function choose(title, options, { initial = 0 } = {}) {
     readline.emitKeypressEvents(stdin);
     stdin.setRawMode(true);
     stdin.resume();
-    stdout.write('\x1b[?25l');
+    output.write('\x1b[?25l');
     stdin.on('keypress', onKey);
     draw();
   });

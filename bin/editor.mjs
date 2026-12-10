@@ -1,11 +1,12 @@
 /**
  * VS Code has no command-line switch for "open as preview", so the report gets a fixed name
- * and an editor association for it.
+ * and an editor association for it. Also opens files in VS Code.
  *
  *   node editor.mjs on|off
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,6 +14,43 @@ export const REPORT_NAME = 'ai-review-report.md';
 const SETTING = 'workbench.editorAssociations';
 const PATTERN = `**/${REPORT_NAME}`;
 const VIEW = 'vscode.markdown.preview.editor';
+
+/** Existing paths made of `dir`, each entry of it matching `pattern`, and `rest`. Newest first. */
+function newest(dir, pattern, ...rest) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((name) => pattern.test(name))
+    .map((name) => path.join(dir, name, ...rest))
+    .flatMap((file) => {
+      const stat = statSync(file, { throwIfNoEntry: false });
+      return stat ? [{ file, time: stat.mtimeMs }] : [];
+    })
+    .sort((a, b) => b.time - a.time)
+    .map(({ file }) => file);
+}
+
+/**
+ * Runs `code` with `args`, and says whether it worked. On WSL and SSH, a terminal outside VS Code
+ * has no `code` command, and one that outlived its window (a reload, tmux) points at a closed
+ * connection. Then the server's own command is tried with each open window, newest first.
+ */
+export function openInVsCode(args) {
+  const run = (command, env = process.env) =>
+    spawnSync(command, args, { env, stdio: 'ignore', timeout: 10_000 }).status === 0;
+  if (run('code')) return true;
+
+  const server = path.join(homedir(), '.vscode-server');
+  const remote = ['bin', 'remote-cli', 'code'];
+  const [cli] = [
+    ...newest(path.join(server, 'cli/servers'), /./, 'server', ...remote),
+    ...newest(path.join(server, 'bin'), /./, ...remote),
+  ];
+  if (!cli) return false;
+  const runtime = process.env.XDG_RUNTIME_DIR || tmpdir();
+  return newest(runtime, /^vscode-ipc-.*\.sock$/).some((socket) =>
+    run(cli, { ...process.env, VSCODE_IPC_HOOK_CLI: socket }),
+  );
+}
 
 /** Settings of the VS Code installations on this machine: remote (WSL, SSH) and desktop. */
 function settingsFiles() {

@@ -57,14 +57,22 @@ node=$(command -v node) || fail "Node.js 18 or newer is required."
 [[ -z $current || $current == "$dir/hooks" ]] ||
   fail "core.hooksPath is already set to '$current'. Remove it first: git config --global --unset core.hooksPath"
 
-[[ -n $tool ]] || tool=$(git config --global --get aireview.tool || true)
 if [[ -z $tool ]]; then
+  configured=$(git config --global --get aireview.tool || true)
   found=()
   for candidate in claude cursor antigravity; do
     find_tool "$candidate" >/dev/null && found+=("$candidate")
   done
-  ((${#found[@]} == 1)) || fail "choose the AI tool with --tool (found: ${found[*]:-none})."
-  tool=${found[0]}
+  if [[ -t 0 && -t 2 ]]; then
+    # The ${found[@]+...} form keeps an empty list from failing under `set -u` in older Bash.
+    tool=$("$node" "$dir/bin/pick-tool.mjs" "$configured" ${found[@]+"${found[@]}"}) ||
+      fail "no AI tool was selected, so nothing was changed."
+  elif [[ -n $configured ]]; then
+    tool=$configured
+  else
+    ((${#found[@]} == 1)) || fail "choose the AI tool with --tool (found: ${found[*]:-none})."
+    tool=${found[0]}
+  fi
 fi
 if [[ -z $bin ]]; then
   bin=$(find_tool "$tool") || fail "the $tool CLI was not found. Install it and sign in, or pass --bin."

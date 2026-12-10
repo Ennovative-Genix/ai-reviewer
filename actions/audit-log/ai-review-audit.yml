@@ -1,0 +1,24 @@
+# Copy to .github/workflows/ai-review-audit.yml in each reviewed repository.
+name: AI review audit log
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: ai-review-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  audit-log:
+    # A fork gets a read-only token, so it could not edit the description.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: Ennovative-Genix/ai-reviewer/actions/audit-log@main
+        with:
+          github-token: ${{ github.token }}

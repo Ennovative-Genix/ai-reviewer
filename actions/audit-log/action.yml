@@ -1,0 +1,13 @@
+name: AI review audit log
+description: Writes the review history from a pull request's commit messages into its description.
+inputs:
+  github-token:
+    description: A token that may edit the pull request.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "$GITHUB_ACTION_PATH/render.mjs"

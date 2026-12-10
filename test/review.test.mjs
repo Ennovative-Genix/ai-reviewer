@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parseLogs } from '../bin/audit.mjs';
 
 const installDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sandboxes = [];
@@ -20,12 +21,12 @@ const input = args.includes('--setting-sources') ? fs.readFileSync(0, 'utf8') : 
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ args, input }) + '\\n');
 if (process.env.FAKE_APPEND) fs.appendFileSync(process.env.FAKE_APPEND, '// edited during review\\n');
 const calls = fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\\n').length;
-const findings = process.env.FAKE_FIXED_AFTER_FIRST && calls > 1 ? [] : JSON.parse(process.env.FAKE_FINDINGS || '[]');
-if (args.includes('--allowedTools')) {
-  if (process.env.FAKE_FIX_FILE) fs.appendFileSync(process.env.FAKE_FIX_FILE, '// fixed by ai\\n');
-  console.log(JSON.stringify({ result: 'Changed it.' }));
-  process.exit(0);
+// As when the developer commits a fix by hand before asking for the re-review.
+if (process.env.FAKE_COMMIT && calls === 1) {
+  fs.appendFileSync(process.env.FAKE_COMMIT, '// fixed by hand\\n');
+  require('node:child_process').execFileSync('git', ['commit', '--quiet', '-am', 'fix: by hand']);
 }
+const findings = process.env.FAKE_FIXED_AFTER_FIRST && calls > 1 ? [] : JSON.parse(process.env.FAKE_FINDINGS || '[]');
 const review = { summary: 'Adds a line.', findings };
 if (process.env.FAKE_MODE === 'hang') setTimeout(() => {}, 60000);
 else if (process.env.FAKE_MODE === 'garbage') console.log('not json');
@@ -55,6 +56,7 @@ function sandbox({ tool = 'claude', install = true } = {}) {
     HOME: dir,
     XDG_CONFIG_HOME: path.join(dir, '.config'),
     XDG_CACHE_HOME: path.join(dir, '.cache'),
+    XDG_RUNTIME_DIR: dir, // keeps the tests away from the sockets of real VS Code windows
     GIT_CONFIG_NOSYSTEM: '1',
     REVIEW_TTY: path.join(dir, 'no-tty'),
     FAKE_LOG: path.join(dir, 'calls.log'),
@@ -121,6 +123,28 @@ function sandbox({ tool = 'claude', install = true } = {}) {
 
   return { dir, env, run, git, commit, project, push, calls, pushed, fake, installer, skillFile, opened };
 }
+
+const KEY = { up: '\x1b[A', down: '\x1b[B', enter: '\r' };
+const hasScript = process.platform === 'linux' && spawnSync('script', ['--version']).status === 0;
+
+/** Runs a command on a pseudo-terminal, pressing each key once the screen has shown its pattern. */
+const onTerminal = (s, cwd, command, steps, extra) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('script', ['-qec', command, '/dev/null'], { cwd, env: { ...s.env, TERM: 'xterm', ...extra } });
+    let screen = '';
+    let step = 0;
+    let seen = 0;
+    const timer = setTimeout(() => (child.kill('SIGKILL'), reject(new Error(`stuck at step ${step}:\n${screen}`))), 20000);
+    child.stdout.on('data', (chunk) => {
+      screen += chunk;
+      let match;
+      while (step < steps.length && (match = steps[step][0].exec(screen.slice(seen)))) {
+        seen += match.index + match[0].length;
+        child.stdin.write(steps[step++][1]);
+      }
+    });
+    child.on('close', (status) => (clearTimeout(timer), resolve({ status, screen })));
+  });
 
 describe('each AI tool', () => {
   for (const tool of ['claude', 'antigravity', 'cursor']) {
@@ -211,6 +235,9 @@ describe('accepting findings', () => {
     writeFileSync(answers, 'a 1\nApproved by lead: see ADO-9 | temporary\n');
     s.push(work, { FAKE_FINDINGS: BLOCKER, REVIEW_INTERACTIVE: '1', REVIEW_TTY: answers });
     assert.match(s.git(work, 'log', '-1', '--format=%B'), /^JUSTIFICATION:\s+Approved by lead: see ADO-9 \/ temporary$/m);
+    assert.equal(s.git(work, 'rev-parse', '--abbrev-ref', '@{u}'), 'origin/feature/ADO-1-x', 'the upstream is set');
+    // Without an upstream, the manual review looks at the whole branch again.
+    s.git(work, 'branch', '--unset-upstream');
     showsAccepted(s, work);
   });
 
@@ -291,6 +318,41 @@ describe('the report', () => {
   });
 });
 
+describe('opening files in VS Code', () => {
+  const script = (file, body) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+  };
+  /** A review typed as: open finding 1, quit. `code` on PATH fails, as with a closed connection. */
+  const openFirst = (s, work) => {
+    script(path.join(s.dir, 'editor-bin/code'), 'exit 1');
+    return s.run('git', ['ai-review'], work, { FAKE_FINDINGS: BLOCKER, REVIEW_INTERACTIVE: '1' }, 'o 1\nq\n');
+  };
+
+  test("falls back to the server's command and an open window", () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const log = path.join(s.dir, 'remote.log');
+    const live = path.join(s.dir, 'vscode-ipc-live.sock');
+    writeFileSync(live, '');
+    utimesSync(live, new Date(2026, 0, 1), new Date(2026, 0, 1));
+    writeFileSync(path.join(s.dir, 'vscode-ipc-closed.sock'), ''); // newer, so tried first
+    script(
+      path.join(s.dir, '.vscode-server/bin/abc/bin/remote-cli/code'),
+      `[ "$VSCODE_IPC_HOOK_CLI" = "${live}" ] || exit 1\necho "$@" >> "${log}"`,
+    );
+    assert.doesNotMatch(openFirst(s, work).output, /could not be opened/);
+    assert.match(readFileSync(log, 'utf8'), /^-g .*app\.js:2$/m);
+  });
+
+  test('says where the file is when VS Code cannot be reached', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    assert.match(openFirst(s, work).output, /VS Code could not be opened\. Open: .*app\.js:2/);
+  });
+});
+
 describe('re-review', () => {
   test('git ai-review includes new files that are not added yet', () => {
     const s = sandbox();
@@ -343,7 +405,8 @@ describe('re-review', () => {
     assert.match(result.output, /Pushed [0-9a-f]+/);
     const head = s.git(work, 'rev-parse', 'HEAD');
     assert.notEqual(head, before);
-    assert.equal(s.git(work, 'log', '-1', '--format=%s'), 'fix: remove the key');
+    assert.equal(s.git(work, 'log', '-1', '--format=%s', 'HEAD~1'), 'fix: remove the key');
+    assert.match(s.git(work, 'log', '-1', '--format=%s'), /^chore\(review\): audit log, 1 new/);
     assert.equal(s.git(remote, 'rev-parse', 'refs/heads/feature/ADO-1-x'), head, 'the new commit is on the remote');
     assert.notEqual(result.status, 0, 'the original push, which carries the older commit, is stopped');
   });
@@ -359,6 +422,60 @@ describe('re-review', () => {
     assert.ok(!s.pushed(remote));
   });
 
+  const acceptAfterRereview = (s, work, choice, extra = {}) => {
+    const answers = path.join(s.dir, 'answers');
+    writeFileSync(answers, `r\na 1\nTest key only, never used in production\n${choice}\n`);
+    return s.push(work, {
+      FAKE_FINDINGS: BLOCKER,
+      FAKE_APPEND: path.join(work, 'app.js'),
+      REVIEW_INTERACTIVE: '1',
+      REVIEW_TTY: answers,
+      ...extra,
+    });
+  };
+  const subjects = (s, work) => s.git(work, 'log', '-2', '--format=%s').split('\n');
+
+  test('accepting after a re-review commits the edits first, then the justification, and pushes both', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const result = acceptAfterRereview(s, work, 'p\nfix: tidy up');
+    assert.match(result.output, /Pushed [0-9a-f]+/);
+    const [record, fix] = subjects(s, work);
+    assert.match(record, /^chore\(review\): accept 1 High/);
+    assert.equal(fix, 'fix: tidy up');
+    assert.equal(s.git(remote, 'rev-parse', 'refs/heads/feature/ADO-1-x'), s.git(work, 'rev-parse', 'HEAD'));
+    assert.match(s.git(remote, 'show', 'refs/heads/feature/ADO-1-x:app.js'), /edited during review/);
+  });
+
+  test('accepting after a re-review, commit only: both are committed and nothing is pushed', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    acceptAfterRereview(s, work, 'c\n');
+    const [record, fix] = subjects(s, work);
+    assert.match(record, /^chore\(review\): accept 1 High/);
+    assert.equal(fix, 'fix: address AI review findings');
+    assert.ok(!s.pushed(remote));
+  });
+
+  test('accepting after a re-review, cancel: nothing is committed', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = s.git(work, 'rev-parse', 'HEAD');
+    acceptAfterRereview(s, work, 'q');
+    assert.equal(s.git(work, 'rev-parse', 'HEAD'), before);
+    assert.ok(!s.pushed(remote));
+  });
+
+  test('edits committed by hand during the review are pushed, with no second commit asked for', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const result = acceptAfterRereview(s, work, 'p', { FAKE_APPEND: '', FAKE_COMMIT: path.join(work, 'app.js') });
+    assert.match(result.output, /Pushed [0-9a-f]+/);
+    assert.doesNotMatch(result.output, /Commit message|Could not commit/);
+    assert.equal(subjects(s, work)[1], 'fix: by hand');
+    assert.equal(s.git(remote, 'rev-parse', 'refs/heads/feature/ADO-1-x'), s.git(work, 'rev-parse', 'HEAD'));
+  });
+
   test('cancelling commits and pushes nothing', () => {
     const s = sandbox();
     const { work, remote } = s.project();
@@ -371,72 +488,7 @@ describe('re-review', () => {
   });
 });
 
-describe('AI fixes', () => {
-  const LOW = { ...JSON.parse(BLOCKER)[0], severity: 'Low', title: 'Unused variable', snippet: 'const a = 1;', line: 1 };
-  const fixPush = (s, work, answers, findings, extra = {}) => {
-    const file = path.join(s.dir, 'answers');
-    writeFileSync(file, answers);
-    return s.push(work, {
-      FAKE_FINDINGS: findings,
-      FAKE_FIX_FILE: path.join(work, 'app.js'),
-      REVIEW_INTERACTIVE: '1',
-      REVIEW_TTY: file,
-      ...extra,
-    });
-  };
-
-  test('fix <n> edits the working tree with edit-only access', () => {
-    const s = sandbox();
-    const { work } = s.project();
-    const result = fixPush(s, work, 'fix 1\nq\n', BLOCKER);
-    assert.match(result.output, /Changed: app\.js/);
-    assert.match(readFileSync(path.join(work, 'app.js'), 'utf8'), /fixed by ai/);
-    const { args, input } = s.calls()[1];
-    assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob,Edit,Write');
-    assert.match(input, /Hard-coded key/);
-  });
-
-  test('fix all sends every finding that is not accepted', () => {
-    const s = sandbox();
-    const { work } = s.project();
-    fixPush(s, work, 'fix all\nq\n', JSON.stringify([...JSON.parse(BLOCKER), LOW]));
-    const { input } = s.calls()[1];
-    assert.match(input, /Hard-coded key/);
-    assert.match(input, /Unused variable/);
-  });
-
-  test('fix is refused for a tool that cannot be limited to editing', () => {
-    const s = sandbox({ tool: 'cursor' });
-    const { work } = s.project();
-    const result = fixPush(s, work, 'fix 1\nq\n', BLOCKER);
-    assert.match(result.output, /only with the Claude CLI/);
-    assert.equal(s.calls().length, 1);
-  });
-});
-
 describe('the arrow-key menu', () => {
-  const KEY = { up: '\x1b[A', down: '\x1b[B', enter: '\r' };
-  const hasScript = process.platform === 'linux' && spawnSync('script', ['--version']).status === 0;
-
-  /** Runs a command on a pseudo-terminal, pressing each key once the screen has shown its pattern. */
-  const onTerminal = (s, cwd, command, steps, extra) =>
-    new Promise((resolve, reject) => {
-      const child = spawn('script', ['-qec', command, '/dev/null'], { cwd, env: { ...s.env, TERM: 'xterm', ...extra } });
-      let screen = '';
-      let step = 0;
-      let seen = 0;
-      const timer = setTimeout(() => (child.kill('SIGKILL'), reject(new Error(`stuck at step ${step}:\n${screen}`))), 20000);
-      child.stdout.on('data', (chunk) => {
-        screen += chunk;
-        let match;
-        while (step < steps.length && (match = steps[step][0].exec(screen.slice(seen)))) {
-          seen += match.index + match[0].length;
-          child.stdin.write(steps[step++][1]);
-        }
-      });
-      child.on('close', (status) => (clearTimeout(timer), resolve({ status, screen })));
-    });
-
   test('arrow keys and Enter select a finding and an action', { skip: !hasScript }, async () => {
     const s = sandbox();
     const { work } = s.project();
@@ -446,15 +498,14 @@ describe('the arrow-key menu', () => {
       'git ai-review',
       [
         [/Select a finding or an action/, KEY.enter], // the first finding
-        [/Show details/, KEY.down + KEY.down + KEY.enter], // Fix with AI
-        [/Changed: app\.js/, ''],
+        [/Show details/, KEY.enter],
+        [/Why: Leaks\./, ''],
         [/Select a finding or an action/, KEY.up + KEY.enter], // wraps round to Quit
       ],
-      { FAKE_FINDINGS: BLOCKER, FAKE_FIX_FILE: path.join(work, 'app.js') },
+      { FAKE_FINDINGS: BLOCKER },
     );
-    assert.match(result.screen, /Changed: app\.js/);
-    assert.match(readFileSync(path.join(work, 'app.js'), 'utf8'), /fixed by ai/);
-    assert.equal(s.calls().length, 2, 'one review, one fix');
+    assert.match(result.screen, /Fix: Use env\./);
+    assert.doesNotMatch(result.screen, /with AI/);
   });
 
   test('Esc steps back, and a typed justification still works on a terminal', { skip: !hasScript }, async () => {
@@ -468,10 +519,10 @@ describe('the arrow-key menu', () => {
         [/Select a finding or an action/, KEY.enter],
         [/Show details/, '\x1b'], // Esc: back to the list
         [/Select a finding or an action/, KEY.enter],
-        [/Show details/, KEY.down + KEY.down + KEY.down + KEY.enter], // Accept with justification
+        [/Show details/, KEY.down + KEY.down + KEY.enter], // Accept with justification
         [/Justification for accepting/, 'Test key only, never used in production\r'],
         [/Accepted\./, ''],
-        [/Select a finding or an action/, KEY.down + KEY.down + KEY.down + KEY.enter], // Quit
+        [/Select a finding or an action/, KEY.down + KEY.down + KEY.enter], // Quit
       ],
       { FAKE_FINDINGS: BLOCKER },
     );
@@ -583,6 +634,159 @@ describe('the review skill', () => {
     assert.notEqual(result.status, 0);
     assert.match(result.output, /skill file .* does not exist/);
     assert.equal(s.calls().length, 0);
+  });
+});
+
+describe('the audit log', () => {
+  const [HIGH] = JSON.parse(BLOCKER);
+  const LOW = JSON.stringify([{ ...HIGH, severity: 'Low', title: 'Weak name' }]);
+  const terminal = (s, text = 'q\n') => {
+    const file = path.join(s.dir, 'answers');
+    writeFileSync(file, text);
+    return { REVIEW_INTERACTIVE: '1', REVIEW_TTY: file };
+  };
+  const logOf = (s, repo, ref = 'HEAD') => parseLogs(s.git(repo, 'log', '--format=%B', ref));
+  const statuses = (log) => log.issues.map((issue) => issue.events.map((event) => event.status));
+  const head = (s, repo, ref = 'HEAD') => s.git(repo, 'rev-parse', ref);
+  const branch = 'refs/heads/feature/ADO-1-x';
+
+  test('a push with findings carries them in an extra commit', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = head(s, work);
+    const result = s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) });
+    assert.match(result.output, /Review history recorded/);
+    assert.equal(head(s, work, 'HEAD~1'), before);
+    assert.equal(head(s, remote, branch), head(s, work));
+    assert.match(s.git(work, 'log', '-1', '--format=%s'), /^chore\(review\): audit log, 1 new \[ADO-1\]$/);
+
+    const log = logOf(s, work);
+    assert.deepEqual(statuses(log), [['open']]);
+    assert.equal(log.issues[0].title, 'Weak name');
+    assert.equal(log.passes[0].by, 'Dev');
+    assert.doesNotMatch(s.git(work, 'log', '-1', '--format=%B'), /const key/, 'no code is copied into the log');
+  });
+
+  test('a clean push adds no commit', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const before = head(s, work);
+    assert.equal(s.push(work, terminal(s)).status, 0);
+    assert.equal(head(s, work), before);
+    assert.equal(head(s, remote, branch), before);
+  });
+
+  test('without a terminal the history waits for a later push', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const before = head(s, work);
+    assert.equal(s.push(work, { FAKE_FINDINGS: LOW }).status, 0);
+    assert.equal(head(s, work), before);
+    s.commit(work, 'other.js', 'const b = 2;\n');
+    s.push(work, terminal(s));
+    assert.deepEqual(statuses(logOf(s, work)), [['open']]);
+  });
+
+  test('an issue blocked, then fixed, is recorded with the commit that fixed it', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    assert.notEqual(s.push(work, { FAKE_FINDINGS: BLOCKER }).status, 0);
+    s.commit(work, 'app.js', 'const a = 1;\nconst key = process.env.KEY;\n', 'fix: read the key from the environment');
+    const fix = s.git(work, 'rev-parse', '--short', 'HEAD');
+    s.push(work, terminal(s));
+
+    const log = logOf(s, work);
+    assert.deepEqual(statuses(log), [['open', 'fixed']]);
+    assert.equal(log.issues[0].events[1].commit, fix);
+    assert.equal(log.issues[0].events[1].subject, 'fix: read the key from the environment');
+    assert.equal(log.passes.length, 2);
+  });
+
+  test('an issue the AI stops reporting stays open while its line is there', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) });
+    s.commit(work, 'other.js', 'const b = 2;\n');
+    s.push(work, terminal(s));
+    assert.deepEqual(statuses(logOf(s, work)), [['open']]);
+  });
+
+  test('an acceptance is in the same commit as the history', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    const before = head(s, work);
+    s.push(work, { FAKE_FINDINGS: BLOCKER, ...terminal(s, 'a 1\nTest key only, never used in production\n') });
+    assert.equal(head(s, work, 'HEAD~1'), before);
+    const [event] = logOf(s, work).issues[0].events;
+    assert.equal(event.status, 'accepted');
+    assert.equal(event.by, 'Dev');
+    assert.equal(event.reason, 'Test key only, never used in production');
+  });
+
+  test('a push that fails after the record commit does not record twice', () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    const hook = path.join(remote, 'hooks/pre-receive');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+    s.git(remote, 'config', 'core.hooksPath', path.dirname(hook)); // the global hooks path would hide it
+    assert.match(s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) }).output, /The push failed/);
+    const recorded = head(s, work);
+    rmSync(hook);
+    assert.equal(s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) }).status, 0);
+    assert.equal(head(s, work), recorded);
+    assert.equal(head(s, remote, branch), recorded);
+  });
+
+  test("a second developer keeps the first one's issues, and can fix them", () => {
+    const s = sandbox();
+    const { work, remote } = s.project();
+    s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) });
+
+    const other = path.join(s.dir, 'other');
+    s.git(s.dir, 'clone', '--quiet', remote, other);
+    s.git(other, 'checkout', '--quiet', 'feature/ADO-1-x');
+    s.git(other, 'config', 'user.name', 'Second Dev');
+    s.commit(other, 'app.js', 'const a = 1;\n', 'fix: drop the key');
+    s.push(other, terminal(s));
+
+    const log = logOf(s, other);
+    assert.deepEqual(statuses(log), [['open', 'fixed']]);
+    assert.deepEqual(log.passes.map((pass) => pass.by), ['Dev', 'Second Dev']);
+    assert.match(s.git(other, 'log', '-1', '--format=%s'), /audit log, 1 fixed/);
+  });
+
+  test('aireview.auditLog=false adds no commit', () => {
+    const s = sandbox();
+    const { work } = s.project();
+    s.git(work, 'config', 'aireview.auditLog', 'false');
+    const before = head(s, work);
+    assert.equal(s.push(work, { FAKE_FINDINGS: LOW, ...terminal(s) }).status, 0);
+    assert.equal(head(s, work), before);
+  });
+});
+
+describe("the installer's tool picker", () => {
+  test('lists the tools, and the arrow keys choose one', { skip: !hasScript }, async () => {
+    const s = sandbox();
+    const result = await onTerminal(
+      s,
+      s.dir,
+      `bash '${path.join(installDir, 'install.sh')}' --bin '${s.fake}' --skill-file '${s.skillFile}'`,
+      [[/Which AI tool[\s\S]*Antigravity/, KEY.down + KEY.enter]], // from claude, configured, to cursor
+    );
+    assert.equal(result.status, 0, result.screen);
+    assert.equal(s.run('git', ['config', '--global', '--get', 'aireview.tool']).output.trim(), 'cursor');
+  });
+
+  test('Esc changes nothing', { skip: !hasScript }, async () => {
+    const s = sandbox({ install: false });
+    const result = await onTerminal(s, s.dir, `bash '${path.join(installDir, 'install.sh')}'`, [
+      [/Which AI tool[\s\S]*Antigravity/, '\x1b'],
+    ]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.screen, /no AI tool was selected/);
+    assert.equal(s.run('git', ['config', '--global', '--get', 'core.hooksPath']).output.trim(), '');
   });
 });
 
