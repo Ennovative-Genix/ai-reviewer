@@ -672,7 +672,8 @@ describe('the audit log', () => {
     assert.equal(log.passes[0].by, 'Dev');
     const message = s.git(work, 'log', '-1', '--format=%B');
     assert.doesNotMatch(message, /const key/, 'no code is copied into the log');
-    assert.match(message, /AI REVIEW SUMMARY\nGate:\s+no unresolved blockers\nReviews: 1\nIssues:\s+1 raised, 0 fixed, 0 accepted, 1 open\n/);
+    assert.match(message, /AI REVIEW SUMMARY\nIssues:\s+1 raised, 0 fixed, 0 accepted, 1 open\n/);
+    assert.doesNotMatch(message, /Gate:|Reviews:/);
     assert.match(message, /Changed in this update\n-+\nAI-001  OPEN      Low       Weak name\n {8}app\.js:2\n\n-----BEGIN AI-REVIEW-DATA/);
   });
 
@@ -801,7 +802,6 @@ describe('when the AI tool fails', () => {
 
     const text = message(s, work);
     assert.match(text, /^chore\(review\): not reviewed, AI review failed \[ADO-1\]$/m);
-    assert.match(text, /Gate:\s+NOT REVIEWED, the AI review failed\n/);
     assert.match(text, /Not reviewed \(the AI review failed\)\n-+\n[0-9a-f]+  Dev\n {8}Claude did not return a review: You've hit your usage limit/);
     assert.doesNotMatch(text, /abcd1234efgh|#12/, 'secrets and issue numbers are taken out');
     assert.equal(parseLogs(text).passes[0].error.includes('usage limit'), true);
@@ -819,7 +819,7 @@ describe('when the AI tool fails', () => {
     s.commit(work, 'other.js', 'const b = 2;\n');
     s.push(work, terminal(s));
     assert.match(message(s, work), /^chore\(review\): audit log, 1 failed review\(s\)/);
-    assert.match(message(s, work), /Gate:\s+no unresolved blockers; 1 earlier review run\(s\) failed/);
+    assert.match(message(s, work), /Not reviewed \(the AI review failed\)/);
   });
 
   test('retrying a push that failed after the commit adds no second one', () => {

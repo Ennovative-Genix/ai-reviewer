@@ -19,7 +19,7 @@ location, issue, JUSTIFICATION, who accepted it) and pushes it. Commits made by 
 A usage limit, an expired sign-in, a timeout or an unreadable answer does **not** block your push: it goes through
 **without a review**. In a terminal, the tool adds a `not reviewed, AI review failed` commit with the error and pushes
 it (Git then reports "failed to push" for your original command). Elsewhere, such as a GUI client, the push goes through
-unchanged and the failure is recorded with a later push. The PR description shows the gate as incomplete.
+unchanged and the failure is recorded with a later push. The PR description shows a warning.
 
 The code from such a push is not reviewed later by itself. These still block: findings from an earlier review in the same
 run, a missing skill file or AI tool setting, and any error from `git ai-review`, which pushes nothing.
@@ -44,11 +44,10 @@ line moved to another file can show as fixed.
 Actions → General → Access). The action replaces only its own part of the description, between the `ai-review:start`
 and `ai-review:end` comments. Pull requests from forks are skipped.
 
-The section is an audit log: a header with the gate status, a summary scorecard, a ledger of every issue with its
-status and resolution, and the review passes in order. Times are shown in `Asia/Kolkata`; change it with the action's
-`timezone` input.
+The section is an audit log: a summary scorecard, a ledger of every issue with its status and resolution, and the
+review passes in order, each closed until clicked.
 
-**Without the action,** read the commit message: it starts with an `AI REVIEW SUMMARY` (gate status, counts, what
+**Without the action,** read the commit message: it starts with an `AI REVIEW SUMMARY` (counts, what
 changed and what is still open), followed by the same data as JSON, which the action reads.
 
 A squash merge may copy the data into the merge commit message, and rewriting pushed history can drop earlier records.

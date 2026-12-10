@@ -15,7 +15,6 @@ export const STOP = '<!-- ai-review:end -->';
 const MAX_BODY = 65000;
 const SHOWN_FIXED = 10;
 const SHOWN_PASSES = 5;
-const DEFAULT_TIME_ZONE = 'Asia/Kolkata';
 const ICONS = { Critical: '🔴', High: '🟠', Medium: '🟡', Low: '🔵' };
 const STATUS = { open: '⏳ **Open**', fixed: '✅ **Fixed**', accepted: '⚪ **Accepted**' };
 
@@ -41,26 +40,21 @@ function safe(value = '') {
     .join('');
 }
 
+// Markdown is not read inside <summary>, so only HTML and what GitHub links by itself are defused.
+const inSummary = (value = '') =>
+  value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('@', `@${BREAK}`)
+    .replace(/#(?=\d)/g, `#${BREAK}`);
 const code = (value) => `\`${value.replaceAll('`', '').replaceAll('<!--', '<! --')}\``;
 const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 const details = (summary, lines) => ['<details>', `<summary>${summary}</summary>`, '', ...lines, '', '</details>'];
 const row = (...cells) => `| ${cells.join(' | ')} |`;
 
-function formatTime(iso, timeZone) {
-  const options = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
-  const formatIn = (zone) => new Intl.DateTimeFormat('en-IN', { ...options, timeZone: zone, timeZoneName: 'short' });
-  let format;
-  try {
-    format = formatIn(timeZone);
-  } catch {
-    format = formatIn('UTC'); // an unknown time zone name
-  }
-  const part = Object.fromEntries(format.formatToParts(new Date(iso)).map(({ type, value }) => [type, value]));
-  return `${part.year}-${part.month}-${part.day} ${part.hour}:${part.minute} ${part.timeZoneName}`;
-}
-
 /** `compact` leaves out the older entries, for a description close to GitHub's size limit. */
-export function render({ passes, issues }, { compact = false, branch, base, timeZone = DEFAULT_TIME_ZONE } = {}) {
+export function render({ passes, issues }, { compact = false } = {}) {
   const passNumber = new Map(passes.map((pass, index) => [pass.id, index + 1]));
   const numberOf = (passId) => passNumber.get(passId) ?? '?';
   const numbered = numberIssues(issues).map((issue) => ({
@@ -70,26 +64,11 @@ export function render({ passes, issues }, { compact = false, branch, base, time
   }));
   const withStatus = (status) => numbered.filter((issue) => issue.status === status);
   const [open, fixed, accepted] = ['open', 'fixed', 'accepted'].map(withStatus);
-  const blockers = open.filter(isBlocker).length;
   const later = numbered.filter((issue) => issue.found > 1);
   const failed = passes.filter((pass) => pass.error).length;
 
   const header = [
     '# AI Local Code Review Audit Log',
-    [
-      branch && `**Branch:** ${code(branch)}`,
-      base && `**Base:** ${code(base)}`,
-      passes.length && `**Last Recorded Run:** ${formatTime(passes.at(-1).at, timeZone)}`,
-    ]
-      .filter(Boolean)
-      .join(' | ') + '  ',
-    `**Review Passes:** ${passes.length} | **Final Gate Status:** ` +
-      (blockers
-        ? `⛔ ${plural(blockers, 'Unresolved Blocker')}`
-        : failed
-          ? '⚠️ Review Incomplete'
-          : '✅ Ready for Human Review (0 Unresolved Blockers)') +
-      (failed ? '  ' : ''),
     ...(failed ? [`⚠️ **${plural(failed, 'review run')} failed.** That code was pushed without an AI review.`] : []),
   ];
 
@@ -106,11 +85,6 @@ export function render({ passes, issues }, { compact = false, branch, base, time
     metric('Total Issues Raised', numbered.length, `${numbered.length - later.length} in Pass 1, ${later.length} in later passes`),
     metric('Fixed & Verified', fixed.length, 'Confirmed resolved in a later AI pass'),
     metric("Accepted (Won't Fix)", accepted.length, 'Developer justification logged for reviewer sign-off'),
-    metric(
-      'New Issues After Pass 1',
-      later.length,
-      `Found in re-reviews (${later.filter((issue) => issue.status === 'fixed').length} since fixed)`,
-    ),
     metric('Open / Remaining', open.length, openBySeverity),
   ];
 
@@ -147,14 +121,16 @@ export function render({ passes, issues }, { compact = false, branch, base, time
 
   const passSection = (pass) => {
     const number = passNumber.get(pass.id);
-    const heading = (title) => [
-      `#### Pass ${number}: ${title} (${code(`commit ${pass.commit}`)})`,
-      `_${safe(pass.by)} · ${formatTime(pass.at, timeZone)}_`,
-      '',
-    ];
-    if (pass.error) {
-      return [...heading('AI Review Failed'), `* **Not reviewed:** ${safe(pass.error)}`, ''].join('\n');
-    }
+    // Closed until clicked, so that many passes stay one line each.
+    const collapsed = (lines, note = '') =>
+      [
+        ...details(
+          `Pass ${number} (<code>commit ${inSummary(pass.commit)}</code>) - ${inSummary(pass.by)}${note}`,
+          lines,
+        ),
+        '',
+      ].join('\n');
+    if (pass.error) return collapsed([`* **Not reviewed:** ${safe(pass.error)}`], ' - review failed');
     const flagged = [];
     const verified = [];
     const skipped = [];
@@ -179,22 +155,18 @@ export function render({ passes, issues }, { compact = false, branch, base, time
         ? `No blockers; ${plural(stillOpen.length, 'issue')} open.`
         : 'No open issues.';
     const item = (label, ids) => (ids.length ? [`* **${label}:** ${ids.join(', ')}`] : []);
-    return [
-      ...heading(number === 1 ? 'Initial Local Scan' : 'Re-Review'),
+    return collapsed([
       ...item('Verified Fixed', verified),
       ...item('Accepted (Skipped)', skipped),
       ...item('Reopened', reopened),
       `* **${number === 1 ? 'Raised' : 'New Issues Flagged'}:** ${flagged.join(', ') || 'None'}`,
       `* **Result:** ${result}`,
-      '',
-    ].join('\n');
+    ]);
   };
   const older = passes.slice(0, -SHOWN_PASSES);
 
   return [
     ...header,
-    '',
-    '---',
     '',
     ...scorecard,
     '',
@@ -221,11 +193,11 @@ export function splice(body, content) {
   return body.trim() ? `${body.trimEnd()}\n\n${block}` : block;
 }
 
-export function describe(body, log, options = {}) {
+export function describe(body, log) {
   const written = stripBlocks(body);
-  const full = splice(written, render(log, options));
+  const full = splice(written, render(log));
   if (full.length <= MAX_BODY) return full;
-  const compact = splice(written, render(log, { ...options, compact: true }));
+  const compact = splice(written, render(log, { compact: true }));
   return compact.length <= MAX_BODY ? compact : body;
 }
 
@@ -251,11 +223,7 @@ async function main() {
   };
   // Read the description now: the one in the event may be older than the author's last edit.
   const body = (await request()).body ?? '';
-  const updated = describe(body, log, {
-    branch: pr.head.ref,
-    base: pr.base.ref,
-    timeZone: process.env.REVIEW_TIMEZONE || DEFAULT_TIME_ZONE,
-  });
+  const updated = describe(body, log);
   if (updated === body) return console.log('The description is up to date, or too long to add to.');
   await request({ method: 'PATCH', body: JSON.stringify({ body: updated }) });
   console.log('Description updated.');

@@ -28,11 +28,10 @@ const second = {
 const log = parseLogs(`${commit(second)}\n${commit(first)}`);
 
 suite('the PR description', () => {
-  test('merges commits and shows the header, scorecard, ledger and passes', () => {
-    const text = render(log, { branch: 'feat/x', base: 'development' });
-    assert.match(text, /^# AI Local Code Review Audit Log\n\*\*Branch:\*\* `feat\/x` \| \*\*Base:\*\* `development` \| /);
-    assert.match(text, /\*\*Last Recorded Run:\*\* 2026-12-10 17:32 IST/);
-    assert.match(text, /\*\*Review Passes:\*\* 2 \| \*\*Final Gate Status:\*\* ✅ Ready for Human Review \(0 Unresolved Blockers\)/);
+  test('merges commits and shows the scorecard, ledger and collapsed passes', () => {
+    const text = render(log);
+    assert.match(text, /^# AI Local Code Review Audit Log\n\n### Summary Scorecard\n/);
+    assert.doesNotMatch(text, /Branch:|Base:|Last Recorded Run|Review Passes:|Gate Status|New Issues After|Re-Review|IST|UTC/);
     assert.match(text, /\| \*\*Total Issues Raised\*\* \| 3 \| 2 in Pass 1, 1 in later passes \|/);
     assert.match(text, /\| \*\*Accepted \(Won't Fix\)\*\* \| 0 \| — \|/);
     assert.match(text, /\| \*\*Open \/ Remaining\*\* \| 2 \| 1 Medium, 1 Low \|/);
@@ -40,34 +39,32 @@ suite('the PR description', () => {
       text,
       /\| \*\*AI-001\*\* \| 🟠 High \| `src\/app\.ts:7` \| No signature check \| Pass 1 \| ✅ \*\*Fixed\*\* \| add guard \(a1b2c3d\)\. Verified in Pass 2\. \|/,
     );
-    assert.match(text, /#### Pass 1: Initial Local Scan \(`commit c0ffeep1`\)[\s\S]*\*\*Raised:\*\* `AI-001` \(High\), `AI-002` \(Low\)\n\* \*\*Result:\*\* 1 blocker open, 1 other issue open\./);
     assert.match(
       text,
-      /#### Pass 2: Re-Review[\s\S]*_Dev B · 2026-12-10 17:32 IST_[\s\S]*\*\*Verified Fixed:\*\* `AI-001`\n\* \*\*New Issues Flagged:\*\* `AI-003` \(Medium\)\n\* \*\*Result:\*\* No blockers; 2 issues open\./,
+      /<details>\n<summary>Pass 1 \(<code>commit c0ffeep1<\/code>\) - Dev A<\/summary>\n\n\* \*\*Raised:\*\* `AI-001` \(High\), `AI-002` \(Low\)\n\* \*\*Result:\*\* 1 blocker open, 1 other issue open\.\n\n<\/details>/,
     );
-    assert.match(render(log, { timeZone: 'UTC' }), /2026-12-10 12:02 UTC/);
-    assert.match(render(log, { timeZone: 'Not/AZone' }), /12:02 UTC/);
+    assert.match(
+      text,
+      /<summary>Pass 2 \(<code>commit c0ffeep2<\/code>\) - Dev B<\/summary>\n\n\* \*\*Verified Fixed:\*\* `AI-001`\n\* \*\*New Issues Flagged:\*\* `AI-003` \(Medium\)\n\* \*\*Result:\*\* No blockers; 2 issues open\./,
+    );
+    assert.doesNotMatch(text, /<details open/);
   });
 
-  test('shows open blockers and justifications', () => {
+  test('shows justifications', () => {
     const text = render({
       passes: [pass('p1', 1)],
-      issues: [
-        issue('a', 'Critical', 'Injection', [event('p1', 'open', 1)]),
-        issue('b', 'High', 'No test', [event('p1', 'accepted', 1, { by: 'Dev A', reason: 'Covered by e2e' })]),
-      ],
+      issues: [issue('b', 'High', 'No test', [event('p1', 'accepted', 1, { by: 'Dev A', reason: 'Covered by e2e' })])],
     });
-    assert.match(text, /⛔ 1 Unresolved Blocker/);
     assert.match(text, /⚪ \*\*Accepted\*\* \| \*\*Dev Note \(Dev A\):\*\* Covered by e2e \|/);
   });
 
   test('says when a review run failed, also with no issues', () => {
-    const text = render({ passes: [{ ...pass('p1', 1), error: 'Claude: usage limit @team' }], issues: [] });
-    assert.match(text, /\*\*Final Gate Status:\*\* ⚠️ Review Incomplete/);
+    const text = render({ passes: [{ ...pass('p1', 1, '@boss <b>'), error: 'Claude: usage limit @team' }], issues: [] });
     assert.match(text, /1 review run failed\.\*\* That code was pushed without an AI review/);
-    assert.match(text, /#### Pass 1: AI Review Failed[\s\S]*\*\*Not reviewed:\*\* Claude: usage limit/);
+    assert.match(text, /<summary>Pass 1 \(.*\) - .* - review failed<\/summary>/);
+    assert.match(text, /\*\*Not reviewed:\*\* Claude: usage limit/);
     assert.match(text, /No issues recorded\./);
-    assert.doesNotMatch(text, /@team|No open issues|Ready for Human Review/);
+    assert.doesNotMatch(text, /@team|@boss|<b>|No open issues/);
   });
 
   test('collapses older passes, and shortens the ledger when space runs out', () => {

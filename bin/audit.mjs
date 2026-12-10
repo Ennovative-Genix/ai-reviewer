@@ -148,14 +148,8 @@ export function parseLogs(messages) {
 export function formatSummary(all, added) {
   const issues = numberIssues(all.issues);
   const count = (status) => issues.filter((issue) => latest(issue).status === status).length;
-  const blockers = issues.filter((issue) => latest(issue).status === 'open' && isBlocker(issue)).length;
   const changed = new Set(added.issues.map((issue) => issue.key));
   const indent = ' '.repeat(8);
-  const failed = all.passes.filter((pass) => pass.error);
-  const blocking = blockers ? `${blockers} unresolved blocker(s)` : 'no unresolved blockers';
-  const gate = all.passes.at(-1)?.error
-    ? `NOT REVIEWED, the AI review failed${blockers ? `; ${blocking}` : ''}`
-    : `${blocking}${failed.length ? `; ${failed.length} earlier review run(s) failed` : ''}`;
   const notReviewed = added.passes
     .filter((pass) => pass.error)
     .map((pass) => `${pass.commit}  ${pass.by}\n${indent}${pass.error}`);
@@ -174,8 +168,6 @@ export function formatSummary(all, added) {
 
   return [
     `${SUMMARY}\n` +
-      `Gate:    ${gate}\n` +
-      `Reviews: ${all.passes.length}\n` +
       `Issues:  ${issues.length} raised, ${count('fixed')} fixed, ${count('accepted')} accepted, ${count('open')} open`,
     ...(notReviewed.length ? [`${heading('Not reviewed (the AI review failed)')}\n${notReviewed.join('\n\n')}`] : []),
     ...section('Changed in this update', issues.filter((issue) => changed.has(issue.key))),
